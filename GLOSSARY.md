@@ -29,12 +29,45 @@ The **Canvas** arrangement for a window between about 1.1:1 and 2.4:1: album and
 **Narrow Layout**:
 The **Canvas** arrangement for a window taller than about 1.1:1: one column, top to bottom.
 
+**Account**:
+The Spotify subscription identity Pixamp is signed into.
+_Avoid_: user, profile, login
+
+**Spotify Device**:
+The Spotify Connect device Pixamp registers for its **Account**, named Pixamp, so Spotify apps can target Pixamp for playback.
+_Avoid_: speaker, endpoint, Connect speaker
+
+**Playback Owner**:
+The one Pixamp instance on a host that drives the **Spotify Device** and **Player**; other Pixamp instances stay idle.
+_Avoid_: leader, primary, master
+
 **Player**:
-The media player Pixamp is currently showing and controlling, picked from the desktop's MPRIS players by the configured priority order. It is often Spotify playing in Chrome, but it can be any MPRIS player.
-_Avoid_: Spotify (when meaning any Player), source, client
+The Spotify playback Pixamp is showing and controlling for its **Account**.
+_Avoid_: Spotify (when meaning the Player), source, client, MPRIS player
+
+**Library**:
+The **Account**'s Spotify playlists, albums, artists and tracks, which Pixamp browses and can modify.
+_Avoid_: catalog, collection
+
+**Queue**:
+The Spotify Connect queue of tracks lined up to play on the **Player**.
+_Avoid_: playlist (when meaning the queue), local queue
+
+**Search**:
+A Spotify query and its results, used to choose music for the **Queue** or save to the **Library**.
+_Avoid_: query, lookup
+
+**Sign In Screen**:
+The **Canvas** shown while no **Account** is signed in: it offers sign-in and no **Transport**.
+_Avoid_: login screen, auth screen
+
+**Browse Screen**:
+The **Canvas** screen that replaces playback with browsable lists for **Search**, **Library** and **Queue**.
+_Avoid_: overlay, panel
 
 **Idle Screen**:
-What the **Canvas** shows while no **Player** is present.
+What the **Canvas** shows while the **Player** is not playing: signed-in idle, stopped, or playback unavailable.
+_Avoid_: home screen
 
 **Dimmed**:
 The **Canvas** state after five minutes paused without a touch: faded to 20% brightness until a touch, command or track change.
@@ -61,12 +94,20 @@ Four **Colour Roles** in order of distance from the **Canvas** background: for b
 **Album Art**:
 The cover of the track the **Player** is playing, drawn as a small pixel image in the cover's own colours.
 
+**Spotify Attribution**:
+The official Spotify logo and the link back to the applicable Spotify item shown with Spotify content.
+_Avoid_: branding, credit, watermark
+
+**Link Back**:
+The touch action that opens the applicable Spotify item in Spotify: OPEN SPOTIFY when Spotify is installed, GET SPOTIFY FREE otherwise.
+_Avoid_: attribution link, Spotify link
+
 **Record**:
-The pixel vinyl on the **Canvas** whose label is the **Album Art**. Its spin state shows whether the **Player** is playing.
+The pixel vinyl on the **Canvas** carrying the **Album Art**. Its grooves spin while the **Player** is playing; the Album Art itself stays static and uncropped.
 _Avoid_: vinyl sprite, album art (when meaning the record)
 
 **Transport**:
-The playback controls on the **Canvas**: previous, play/pause, next and the **HP Bar**.
+The playback controls on the **Canvas**: previous, play/pause, next, shuffle, repeat and the **HP Bar**.
 
 **HP Bar**:
 The bar showing the **Player**'s progress through the current track. It is the seek bar of the **Transport**.

@@ -54,16 +54,20 @@ use crate::config::Config;
 use crate::draw;
 use crate::layout::{self, Layout};
 use crate::model::Model;
-use crate::mpris::{self, Command};
+use crate::mpris::Command;
 use crate::render::{Handles, Renderer};
+use crate::spotify::service::{UiCommand, WorkerEvent};
 use crate::text::Text;
 use crate::{album, audio, clock, config, palette, status, theme};
 
 /// Something for the compositor loop, from one of the other threads.
+#[allow(clippy::large_enum_variant)]
 pub enum AppEvent {
-    Player(mpris::Event),
+    Worker(WorkerEvent),
     /// The cover for an `mpris:artUrl`, when it could be loaded.
     Art(String, Option<Art>),
+    /// The cover for a Browse item page, when it could be loaded.
+    BrowseArt(String, Option<Art>),
 }
 
 /// Everything the loop needs that is not Wayland.
@@ -76,6 +80,7 @@ pub struct App {
     pub events: Receiver<AppEvent>,
     pub event_tx: Sender<AppEvent>,
     pub commands: Sender<Command>,
+    pub ui_commands: Sender<UiCommand>,
     pub audio: audio::Handle,
     pub status: status::Handle,
     pub theme: theme::ThemeWatcher,
@@ -421,48 +426,95 @@ impl Ui {
 
     /// Start loading the cover when the track has a new `artUrl`.
     fn load_art(&mut self) {
-        let Some(url) = self
+        if let Some(url) = self
             .app
             .model
             .player
             .as_ref()
             .and_then(|p| p.track.art_url.clone())
-        else {
-            return;
-        };
-        if self.app.model.art_for.as_deref() == Some(url.as_str()) {
-            return;
+            && self.app.model.art_for.as_deref() != Some(url.as_str())
+        {
+            self.app.model.art_for = Some(url.clone());
+            let events = self.app.event_tx.clone();
+            let Ok(mut wake) = self.app.wake_tx.try_clone() else {
+                return;
+            };
+            std::thread::Builder::new()
+                .name("pixamp-art".into())
+                .spawn(move || {
+                    let art = album::load(&url, album::ART_SIZE)
+                        .map_err(|e| tracing::debug!("cover {url}: {e:#}"))
+                        .ok();
+                    let _ = events.send(AppEvent::Art(url, art));
+                    let _ = wake.write(&[1]);
+                })
+                .ok();
         }
-        self.app.model.art_for = Some(url.clone());
-        let events = self.app.event_tx.clone();
-        let Ok(mut wake) = self.app.wake_tx.try_clone() else {
-            return;
-        };
-        std::thread::Builder::new()
-            .name("pixamp-art".into())
-            .spawn(move || {
-                let art = album::load(&url, album::ART_SIZE)
-                    .map_err(|e| tracing::debug!("cover {url}: {e:#}"))
-                    .ok();
-                let _ = events.send(AppEvent::Art(url, art));
-                let _ = wake.write(&[1]);
-            })
-            .ok();
+        let cover = self.browse_cover_url();
+        match cover {
+            Some(url) => {
+                if self.app.model.browse_art_for.as_deref() != Some(url.as_str()) {
+                    self.app.model.browse_art_for = Some(url.clone());
+                    self.app.model.browse_art = None;
+                    let events = self.app.event_tx.clone();
+                    let Ok(mut wake) = self.app.wake_tx.try_clone() else {
+                        return;
+                    };
+                    std::thread::Builder::new()
+                        .name("pixamp-browse-art".into())
+                        .spawn(move || {
+                            let art = album::load(&url, album::ART_SIZE)
+                                .map_err(|e| tracing::debug!("cover {url}: {e:#}"))
+                                .ok();
+                            let _ = events.send(AppEvent::BrowseArt(url, art));
+                            let _ = wake.write(&[1]);
+                        })
+                        .ok();
+                }
+            }
+            None => {
+                self.app.model.browse_art = None;
+                self.app.model.browse_art_for = None;
+            }
+        }
+    }
+
+    fn browse_cover_url(&self) -> Option<String> {
+        use crate::model::{BrowseView, Screen};
+        match &self.app.model.screen {
+            Screen::Browse(BrowseView::Album {
+                album: Some(item), ..
+            }) => item.cover_url.clone(),
+            Screen::Browse(BrowseView::Artist {
+                artist: Some(item), ..
+            }) => item.cover_url.clone(),
+            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
+                detail.playlist.cover_url.clone()
+            }
+            Screen::Browse(BrowseView::TrackDetail { track }) => track.cover_url.clone(),
+            _ => None,
+        }
     }
 
     fn on_app_events(&mut self) {
         let now = Instant::now();
         while let Ok(event) = self.app.events.try_recv() {
             match event {
-                AppEvent::Player(event) => self.app.model.apply_event(&event, now),
+                AppEvent::Worker(event) => self.app.model.apply_worker_event(&event, now),
                 AppEvent::Art(url, art) => {
                     if self.app.model.art_for.as_deref() == Some(url.as_str()) {
                         self.app.model.art = art;
                     }
                 }
+                AppEvent::BrowseArt(url, art) => {
+                    if self.app.model.browse_art_for.as_deref() == Some(url.as_str()) {
+                        self.app.model.browse_art = art;
+                    }
+                }
             }
             self.dirty = true;
         }
+        self.load_art();
     }
 
     fn on_theme(&mut self) {
@@ -501,27 +553,52 @@ impl Ui {
         Some((f64::from(x - l.hp.x) / f64::from(l.hp.w.max(1))).clamp(0.0, 1.0))
     }
 
+    fn screen_hit(&self, l: &Layout, gx: i32, gy: i32) -> Option<layout::Hit> {
+        use crate::model::Screen;
+        let screen = &self.app.model.screen;
+        let screen_layout = l.screen_layout(screen, self.app.model.confirmation.is_some());
+        let hit = screen_layout.hit(gx, gy);
+        match screen {
+            Screen::Playback | Screen::Idle => hit.or_else(|| l.hit(gx, gy)),
+            Screen::Browse(_) | Screen::SignIn | Screen::Pairing => hit,
+        }
+    }
+
     fn press(&mut self, x: f64, y: f64) {
         let Some(l) = self.layout.clone() else {
             return;
         };
         let (gx, gy) = self.grid(x, y);
-        let Some(hit) = l.hit(gx, gy) else {
+        let Some(hit) = self.screen_hit(&l, gx, gy) else {
             return;
         };
-        let fraction = match hit {
-            layout::Hit::Hp => self.hp_fraction(gx),
-            _ => None,
-        };
-        let caps = self
-            .app
-            .model
-            .player
-            .as_ref()
-            .map(|p| p.caps)
-            .unwrap_or_default();
-        let command = self.app.model.press(hit, fraction, caps, Instant::now());
-        self.send(command);
+        let now = Instant::now();
+        if matches!(
+            hit,
+            layout::Hit::Prev
+                | layout::Hit::Play
+                | layout::Hit::Next
+                | layout::Hit::Shuffle
+                | layout::Hit::Repeat
+                | layout::Hit::Hp
+        ) {
+            let fraction = match hit {
+                layout::Hit::Hp => self.hp_fraction(gx),
+                _ => None,
+            };
+            let caps = self
+                .app
+                .model
+                .player
+                .as_ref()
+                .map(|p| p.caps)
+                .unwrap_or_default();
+            let command = self.app.model.press(hit, fraction, caps, now);
+            self.send(command);
+        } else {
+            let commands = self.app.model.press_screen(hit, now);
+            self.send_ui(commands);
+        }
     }
 
     fn motion(&mut self, x: f64, _y: f64) {
@@ -552,6 +629,15 @@ impl Ui {
                 tracing::warn!("Player thread is gone: {e}");
             }
             self.app.model.command_sent(command, now);
+        }
+        self.dirty = true;
+    }
+
+    fn send_ui(&mut self, commands: Vec<UiCommand>) {
+        for command in commands {
+            if let Err(e) = self.app.ui_commands.send(command) {
+                tracing::warn!("Spotify worker is gone: {e}");
+            }
         }
         self.dirty = true;
     }
@@ -594,6 +680,42 @@ impl Ui {
     }
 
     fn needs_marquee(&mut self, l: &Layout) -> bool {
+        if !matches!(self.app.model.screen, crate::model::Screen::Playback) {
+            let sl = l.screen_layout(
+                &self.app.model.screen,
+                self.app.model.confirmation.is_some(),
+            );
+            let header = draw::screen_header_text(&self.app.model);
+            if self
+                .app
+                .text
+                .line(
+                    &header,
+                    draw::screen_text_px(l),
+                    crate::text::Weight::SemiBold,
+                )
+                .width
+                > sl.metadata.w
+            {
+                return true;
+            }
+            if !matches!(
+                self.app.model.screen,
+                crate::model::Screen::SignIn | crate::model::Screen::Pairing
+            ) && sl.items.iter().any(|rect| {
+                draw::screen_item_texts(&self.app.model)
+                    .into_iter()
+                    .any(|text| {
+                        self.app
+                            .text
+                            .line(&text, draw::screen_text_px(l), crate::text::Weight::Regular)
+                            .width
+                            > rect.w
+                    })
+            }) {
+                return true;
+            }
+        }
         let title = self
             .app
             .model
@@ -839,7 +961,10 @@ impl PointerHandler for Ui {
             match event.kind {
                 Enter { .. } | Motion { .. } => {
                     let (gx, gy) = self.grid(x, y);
-                    let hover = self.layout.as_ref().and_then(|l| l.hit(gx, gy));
+                    let hover = self
+                        .layout
+                        .as_ref()
+                        .and_then(|l| self.screen_hit(l, gx, gy));
                     if hover != self.app.model.hover {
                         self.app.model.hover = hover;
                         self.dirty = true;

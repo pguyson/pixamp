@@ -112,6 +112,13 @@ pub fn fixture_model(
 ) -> Model {
     let mut m = Model::new(palette, 3.0 * crate::model::LEVEL_SECONDS + 400.0, now);
     m.dim_after = Duration::from_secs(5 * 60);
+    m.account_signed_in = true;
+    m.playback_enabled = true;
+    m.screen = if fixture == Fixture::Idle {
+        crate::model::Screen::Idle
+    } else {
+        crate::model::Screen::Playback
+    };
     let evening = chrono::DateTime::parse_from_rfc3339("2026-12-24T14:05:00+07:00").unwrap();
     m.clock = vec![clock::format(evening, lang)];
     m.zones = vec!["Los Angeles 23:05".to_string()];
@@ -133,6 +140,7 @@ pub fn fixture_model(
                     album: Some("ตาสว่าง".into()),
                     length_us: Some(245_000_000),
                     art_url: Some("file:///fixture/cover.png".into()),
+                    ratings: Vec::new(),
                 },
                 status: if fixture == Fixture::Paused {
                     Playback::Paused
@@ -146,6 +154,9 @@ pub fn fixture_model(
                     can_play: true,
                     can_pause: true,
                     can_seek: true,
+                    can_add_to_queue: true,
+                    can_shuffle: true,
+                    can_repeat: true,
                 },
                 shuffle: if fixture == Fixture::Playing {
                     Some(true)

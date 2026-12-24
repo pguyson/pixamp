@@ -1,24 +1,32 @@
 # Pixamp
 
-A retro pixel-style controller and visualizer for the music playing on your
-desktop. Pixamp is an ordinary Wayland window: move it, resize it, fullscreen
-it on the monitor you want. It controls whatever MPRIS player is running
-(Spotify in Chrome included), visualises the sound of your default output,
-follows the Omarchy theme and language live, and answers to touch and mouse
-alike.
+A retro pixel-style Spotify controller and visualizer. Pixamp is an ordinary
+Wayland window: move it, resize it, fullscreen it on the monitor you want.
+It controls Spotify playback through its own Spotify Connect device named
+Pixamp, browses and edits your Spotify library, playlists and queue through
+the Spotify Web API, visualises the sound of your default output, follows
+the Omarchy theme and language live, and answers to touch and mouse alike.
 
 ![Pixamp on a 32:9 monitor](tests/golden/wide-playing.png)
 
 ## What it shows
 
-- **Record**: a pixel vinyl whose label is the album cover, spinning while the
-  Player plays.
+- **Record**: a pixel vinyl whose label is square uncropped Album Art in its
+  original colours, with grooves spinning while the Player plays and the
+  artwork itself kept static.
 - **Track info**: title, artists and album in Mali (Thai and Latin), with a
   marquee for long titles.
-- **HP bar**: progress through the track; drag it to seek.
+- **HP bar**: progress through the track; drag it to seek when the session
+  advertises seek.
 - **XP bar**: today's Listening Time; one Level per 30 minutes of playback.
-- **Transport**: previous, play/pause, next, plus shuffle and repeat when the
-  Player offers them.
+- **Transport**: previous, play/pause, next, shuffle and repeat, shown only
+  for actions the Spotify session advertises.
+- **Browse Screen**: Search, Library and Queue tabs with paged results, track,
+  album, artist and playlist pages, Save/Remove library actions, playlist
+  creation/editing/items, and Add to queue.
+- **Spotify attribution**: the official Spotify logo in a dedicated slot,
+  with an OPEN SPOTIFY link-back when Spotify is installed, or GET SPOTIFY FREE
+  otherwise.
 - **Visualizer**: 48 log-spaced bars of the default output's sound, with
   falling peak caps.
 - **Clock and Status**: local time and date (plus extra time zones if you
@@ -33,8 +41,8 @@ bin/install        # ~/.local/bin/pixamp, launcher entry and icon
 ```
 
 Needs a Wayland compositor with `xdg_shell`, `wp_viewporter` and (for
-fractional scales) `wp_fractional_scale_v1`, PipeWire, and Rust 1.100 or newer.
-No other setup: no udev rules, no compositor config.
+fractional scales) `wp_fractional_scale_v1`, PipeWire, Rust 1.100 or newer, and
+Spotify Soloist for Spotify playback. No udev rules or compositor config.
 
 To start it with your session:
 
@@ -44,6 +52,28 @@ systemctl --user enable --now pixamp.service
 ```
 
 The unit restarts Pixamp if it crashes and stops with your session.
+
+## Spotify setup
+
+Pixamp playback needs Spotify's official Soloist binary installed separately
+(`[spotify] soloist_bin` or `soloist` on `PATH`) and a Spotify Premium account.
+Create a Personal-tier Spotify Developer app for your own use, add the
+loopback redirect URI `http://127.0.0.1:<port>/pixamp/callback`, and put its
+Client ID in `[spotify] client_id`. No client secret is needed.
+
+```sh
+pixamp auth soloist-key   # hidden prompt or stdin pipe; stores the key in Soloist
+```
+
+Start Pixamp, sign in through your browser, then pair Pixamp's Spotify Device
+when Pixamp prompts you to pair: select Pixamp's Spotify app in Spotify and pair
+the device. Signing in to your Account and pairing the Spotify Device are
+separate. After logout, set up the Soloist API key and pair Pixamp again on
+the next sign-in.
+
+Dashboard and Soloist downloads:
+`https://developer.spotify.com/dashboard/soloist` and
+`https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates`.
 
 ## Run
 
@@ -62,8 +92,11 @@ optional. An unreadable file is reported on the Canvas, not ignored.
 ```toml
 monitor = "XENEON EDGE"          # output description substring for the fullscreen hint
 
-[player]
-priority = ["spotify", "spotifyd", "spotify_player", "ncspot", "chrom"]
+[spotify]
+playback = true                  # false keeps Pixamp on the Idle Screen
+bitrate = "high"                 # high or normal
+client_id = "your-client-id"     # Personal-tier Spotify Developer app Client ID
+# soloist_bin = "soloist"        # optional override; otherwise Soloist from PATH
 
 [status]
 battery = true
@@ -78,18 +111,38 @@ zones = ["Asia/Bangkok"]         # extra clocks, IANA names
 dim_minutes = 5                  # paused and untouched, the Canvas dims
 ```
 
-State lives in `~/.local/state/pixamp/` (Listening Time per monitor) and
-`~/.cache/pixamp/art/` (album covers).
+State lives in `~/.local/state/pixamp/` (Listening Time per monitor and
+owner-only Spotify credentials/device identity) and `~/.cache/pixamp/art/`
+(bounded album-art cache). Soloist's Pixamp-owned data and cache live under
+`~/.local/state/pixamp/soloist/` and `~/.cache/pixamp/soloist/`. Logout clears
+Pixamp's Spotify credentials, Web API in-memory caches and Album Art cache.
 
 ## Behaviour worth knowing
 
-- The Player is chosen from the MPRIS names on the session bus by `priority`;
-  through Chrome, that is whatever tab Chrome considers its active media
+- Pixamp serves its own MPRIS service, `org.mpris.MediaPlayer2.pixamp`, when
+  your Account is signed in and the Spotify session is paired (or idle and
+  paired); Spotify apps can drive Pixamp's Spotify Device and Pixamp mirrors
+  playback state and advertised actions. MPRIS is withdrawn on logout or when
+  playback is unavailable.
+- If playback is unavailable (not paired, Soloist exit/bind failure, expired
+  build, owner conflict), a signed-in Account still keeps Browse/Library/Search
+  through the Web API; the Canvas shows an Idle Screen Notice and pairing or
+  re-authentication touch actions. Soloist exit 10 shows the downloads link.
+- Only one Playback Owner runs Soloist on a host. Other Pixamp instances on
+  `[spotify] playback = false` stay on the Idle Screen without a second Connect
   session.
-- Chrome's MPRIS has no shuffle, repeat or volume, so those controls appear
-  only with players that expose them. There is no volume control at all.
-- Position is extrapolated between `Position` reads (after each command, on
-  `Seeked`, every 30 s while playing, and after a gap longer than 2 s).
+- Transport, seek, shuffle and repeat controls are shown only for actions the
+  current Spotify session advertises. The HP bar seeks by absolute position.
+- Album Art is square and uncropped, keeps its original colours with only
+  pixel-grid downsampling, and is never clipped into a circular label,
+  rotated or overlaid; vinyl grooves spin. Logo attribution uses official RGB
+  Spotify assets, full-size or icon-only by available room, with its exclusion
+  zone clear of artwork, text and controls.
+- Browse mutations confirm destructive playlist/library removals, unfollows,
+  deletes and clears. Queue is the Spotify Connect queue, paged read-only, and
+  offers Add to queue for tracks without local remove/reorder/clear edits.
+- Logout stops Soloist, clears Pixamp-owned Soloist data and cache, Spotify
+  credentials, and Web/Album Art caches.
 - The theme is re-read within about 100 ms of an Omarchy theme switch; the
   Palette is completed with synthesized steps so every theme stays legible.
 - The window's buffer is always physical pixels, mapped 1:1 through the

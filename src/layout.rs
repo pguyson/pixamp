@@ -6,6 +6,9 @@
 //! monitor, the scale factor is simply how many times bigger the monitor is.
 
 use crate::canvas::Rect;
+use crate::model::{BrowseTab, BrowseView, Screen};
+use crate::spotify::branding::exclusion_zone;
+use crate::spotify::web::MusicKind;
 
 /// The edge of a Fat Pixel in millimetres.
 pub const FAT_PIXEL_MM: f32 = 0.47;
@@ -30,12 +33,62 @@ pub struct Circle {
 /// Something a touch or click can act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
+    // Playback transport and HP Bar.
     Prev,
     Play,
     Next,
     Shuffle,
     Repeat,
     Hp,
+    // Account/Sign In, attribution and screen navigation.
+    SignIn,
+    Logout,
+    Pair,
+    CancelPair,
+    Dashboard,
+    LinkBack,
+    PlaybackTab,
+    BrowseTab(BrowseTab),
+    MusicTab(MusicKind),
+    TagNew,
+    TagHipster,
+    BrowseItem(usize),
+    PagePrev,
+    PageNext,
+    PageSize(u32),
+    Back,
+    // ASCII touch keyboard and playlist editor.
+    Key(char),
+    Backspace,
+    Submit,
+    EditorName,
+    EditorDescription,
+    TogglePublic,
+    ToggleCollaborative,
+    // Spotify item page actions.
+    TrackPlay,
+    TrackQueue,
+    TrackSaveToggle,
+    TrackRemoveToggle,
+    TrackAddPlaylist,
+    AlbumPlay,
+    AlbumSaveToggle,
+    AlbumRemoveToggle,
+    ArtistFollowToggle,
+    ArtistUnfollowToggle,
+    PlaylistPlay,
+    PlaylistSaveToggle,
+    PlaylistRemoveToggle,
+    PlaylistEdit,
+    PlaylistDelete,
+    PlaylistClear,
+    PlaylistItemRemove(usize),
+    PlaylistItemMoveUp(usize),
+    PlaylistItemMoveDown(usize),
+    CreatePlaylist,
+    EditOwnPlaylist(usize),
+    Confirm,
+    ConfirmCancel,
 }
 
 /// Where everything sits, in Fat Pixels of one grid.
@@ -69,7 +122,14 @@ pub struct Layout {
     pub clock: Rect,
     pub date: Rect,
     pub zones: Rect,
+    /// Status strip text box in the footer strip.
     pub status: Rect,
+    /// Dedicated official Spotify logo slot (70x19 Canvas pixels: full logo).
+    pub logo: Rect,
+    /// Spotify link-back touch button adjacent to the logo slot.
+    pub link_back: Rect,
+    /// Playback Canvas Search/Library/Queue touch tabs in the header strip.
+    pub playback_tabs: [Rect; 3],
 
     pub title_px: u32,
     pub artist_px: u32,
@@ -109,19 +169,37 @@ impl Layout {
         let s = |v: i32| (v as f32 * f).round() as i32;
         let m = s(16);
         let w = gw - 2 * m;
+        let header_h = m.max(16);
         // Reserve the rows below first, then give the Record what is left, so
-        // the column always ends inside the window.
+        // the column always ends inside the window and below the footer logo
+        // exclusion zone. These are the same individually rounded offsets
+        // walked below; grouping them before rounding drifts on compact grids.
         let bottom = s(20) + s(24) + s(64) + s(12);
         let vh = s(96);
         let transport_h = s(64) + s(16);
-        let mid = s(44 + 32 + 26 + 32 + 24 + 16 + 24);
-        let top = gh - m - bottom - vh - transport_h - mid - s(24);
-        let r = ((w as f32 * 0.42)
-            .min(top as f32 / 2.0 - s(6) as f32)
-            .max(s(40) as f32))
-        .round() as i32;
+        let below = s(44)
+            + s(32)
+            + s(26)
+            + s(32)
+            + s(24)
+            + s(16)
+            + s(24)
+            + transport_h
+            + vh
+            + s(12)
+            + s(64)
+            + bottom;
+        // Reserve footer strip space for the logo slot and link-back button;
+        // content boxes stay clear of the footer logo exclusion zone.
+        let footer_h = 28;
+        let header_h = header_h.max(m);
+        let available_record = gh - m - footer_h - header_h - s(24) - below;
+        let r = (w as f32 * 0.42)
+            .min((available_record / 2) as f32)
+            .max(s(40) as f32)
+            .round() as i32;
         let cx = gw / 2;
-        let mut y = m + r;
+        let mut y = r + header_h;
         let record = Circle { cx, cy: y, r };
         y += r + s(24);
         let title = Rect::new(m, y, w, s(40));
@@ -158,8 +236,8 @@ impl Layout {
         y += s(64);
         let date = Rect::new(m, y, w / 2, s(20));
         let zones = Rect::new(m + w / 2, y, w / 2, s(20));
-        y += s(24);
-        let status = Rect::new(m, y, w, s(20));
+        let (status, logo, link_back) = footer_rects(m, w, gh, 120, 136);
+        let playback_tabs = playback_tabs(gw, header_h, header_h);
         Layout {
             wide: false,
             scale,
@@ -186,6 +264,9 @@ impl Layout {
             date,
             zones,
             status,
+            logo,
+            link_back,
+            playback_tabs,
             title_px: px(28, f),
             artist_px: px(24, f),
             album_px: px(20, f),
@@ -245,7 +326,10 @@ impl Layout {
             clock: Rect::new(rx, s(236), right_w, s(60)),
             date: Rect::new(rx, s(300), right_w / 2, s(20)),
             zones: Rect::new(rx + right_w / 2, s(300), right_w / 2, s(20)),
-            status: Rect::new(rx, s(326), right_w, s(20)),
+            status: footer_rects(rx, right_w, gh, 120, 136).0,
+            logo: footer_rects(rx, right_w, gh, 120, 136).1,
+            link_back: footer_rects(rx, right_w, gh, 120, 136).2,
+            playback_tabs: playback_tabs(gw, m, m),
             title_px: px(28, f),
             artist_px: px(24, f),
             album_px: px(20, f),
@@ -274,7 +358,8 @@ impl Layout {
         let g = s(32);
         let total = 2 * aux + 3 * t + 4 * g;
         let x0 = (gw - total) / 2;
-        let ty = gh - m - t;
+        let footer_h = 24;
+        let ty = gh - m - t - footer_h;
         let ay = gh - m - s(16) - aux;
 
         Layout {
@@ -306,7 +391,10 @@ impl Layout {
             clock: Rect::new(rx, s(416), rw, s(60)),
             date: Rect::new(rx, s(480), rw / 2, s(20)),
             zones: Rect::new(rx + rw / 2, s(480), rw / 2, s(20)),
-            status: Rect::new(rx, s(506), rw, s(20)),
+            status: footer_rects(rx, rw, gh, 120, 136).0,
+            logo: footer_rects(rx, rw, gh, 120, 136).1,
+            link_back: footer_rects(rx, rw, gh, 120, 136).2,
+            playback_tabs: playback_tabs(gw, m, m),
             title_px: px(28, f),
             artist_px: px(24, f),
             album_px: px(20, f),
@@ -316,8 +404,785 @@ impl Layout {
             aux_icon_scale: (aux * 3 / 4 / 16).max(1),
         }
     }
+}
 
-    /// What a point in Fat Pixels touches.
+/// Footer strip: Status text, dedicated official Spotify logo slot, and the
+/// adjacent Spotify link-back button. The logo slot is 70x19 Canvas pixels when
+/// room permits the full official logo; it falls back to a 21x21 icon slot when
+/// the strip is too narrow. Adjacent supporting boxes retain at least the
+/// exclusion zone (half the rendered icon height).
+fn footer_rects(
+    x0: i32,
+    area_w: i32,
+    gh: i32,
+    preferred_status: i32,
+    preferred_link: i32,
+) -> (Rect, Rect, Rect) {
+    const FULL_W: i32 = 70;
+    const FULL_H: i32 = 19;
+    const ICON: i32 = 21;
+    let gap = exclusion_zone(FULL_H as u32).max(1) as i32 + 1;
+    let icon_gap = exclusion_zone(ICON as u32) as i32;
+    let usable = area_w.max(1);
+    if usable >= FULL_W + preferred_link.min(90) + 2 * gap + preferred_status.min(40) {
+        let link_w = preferred_link
+            .min(usable.saturating_sub(FULL_W + 2 * gap + preferred_status.min(40)))
+            .max(1);
+        let status_w = usable.saturating_sub(FULL_W + link_w + 2 * gap).max(1);
+        let status = Rect::new(x0, gh - 20, status_w, 20);
+        let logo = Rect::new(x0 + status_w + gap, gh - FULL_H, FULL_W, FULL_H);
+        let link_back = Rect::new(logo.x + FULL_W + gap, gh - 24, link_w, 24);
+        (status, logo, link_back)
+    } else {
+        let link_w = preferred_link
+            .min(usable.saturating_sub(ICON + 2 * icon_gap + 20))
+            .max(1);
+        let status_w = usable.saturating_sub(ICON + link_w + 2 * icon_gap).max(1);
+        let status = Rect::new(x0, gh - 20, status_w, 20);
+        let logo = Rect::new(x0 + status_w + icon_gap, gh - ICON, ICON, ICON);
+        let link_back = Rect::new(logo.x + ICON + icon_gap, gh - 24, link_w, 24);
+        (status, logo, link_back)
+    }
+}
+
+/// Playback Canvas header tabs for opening Browse Search/Library/Queue.
+fn playback_tabs(gw: i32, m: i32, header_h: i32) -> [Rect; 3] {
+    let gap = 4.min(m / 4);
+    let available = (gw - 2 * m - 2 * gap).max(3);
+    let width = available / 3;
+    let x0 = m;
+    [
+        Rect::new(x0, 0, width, header_h),
+        Rect::new(x0 + width + gap, 0, width, header_h),
+        Rect::new(x0 + 2 * (width + gap), 0, width, header_h),
+    ]
+}
+
+/// Screen-specific touch geometry for Sign In, Browse lists/details, pairing,
+/// keyboard editors, confirmations and playback header/footer tabs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenLayout {
+    pub grid_w: i32,
+    pub grid_h: i32,
+    /// Header metadata text box.
+    pub metadata: Rect,
+    /// Dedicated Spotify logo slot adjacent to metadata/link-back.
+    pub logo: Rect,
+    /// Spotify link-back touch button adjacent to metadata/link-back.
+    pub link_back: Rect,
+    /// Browse root tabs Search/Library/Queue.
+    pub tabs: [Rect; 3],
+    /// Music-kind filter tabs Tracks/Albums/Artists/Playlists.
+    pub kinds: [Rect; 4],
+    /// Tag filter buttons tag:new / tag:hipster.
+    pub tags: [Rect; 2],
+    /// Touch keyboard keys and controls.
+    pub keys: Vec<(Rect, Hit)>,
+    /// Paged list item rows.
+    pub items: Vec<Rect>,
+    /// Page navigation/limit controls.
+    pub page_prev: Rect,
+    pub page_next: Rect,
+    pub page_size_5: Rect,
+    pub page_size_10: Rect,
+    /// Back button.
+    pub back: Rect,
+    /// Detail/list action buttons.
+    pub actions: Vec<(Rect, Hit)>,
+    /// Confirmation accept/cancel buttons.
+    pub confirm: Rect,
+    pub confirm_cancel: Rect,
+    /// Account Sign In / Logout / pairing controls.
+    pub sign_in: Rect,
+    pub logout: Rect,
+    pub pair: Rect,
+    pub dashboard: Rect,
+    pub cancel_pair: Rect,
+    /// Playback Canvas header tabs (Browse Search/Library/Queue).
+    pub playback_tabs: [Rect; 3],
+    /// Pairing screen LAN instruction text box (non-touch).
+    pub instruction: Rect,
+    /// Persistent/transient notice strip box.
+    pub notice: Rect,
+    /// Album/song cover art box on item pages/lists (square, uncropped).
+    pub cover: Rect,
+    pub playback_tab: Rect,
+}
+
+impl ScreenLayout {
+    fn empty(grid_w: i32, grid_h: i32) -> Self {
+        let zero = Rect::new(0, 0, 0, 0);
+        Self {
+            grid_w,
+            grid_h,
+            metadata: zero,
+            logo: zero,
+            link_back: zero,
+            tabs: [zero; 3],
+            kinds: [zero; 4],
+            tags: [zero; 2],
+            keys: Vec::new(),
+            items: Vec::new(),
+            page_prev: zero,
+            page_next: zero,
+            page_size_5: zero,
+            page_size_10: zero,
+            back: zero,
+            actions: Vec::new(),
+            confirm: zero,
+            confirm_cancel: zero,
+            sign_in: zero,
+            logout: zero,
+            pair: zero,
+            dashboard: zero,
+            cancel_pair: zero,
+            playback_tabs: [zero; 3],
+            instruction: zero,
+            notice: zero,
+            cover: zero,
+            playback_tab: zero,
+        }
+    }
+
+    /// Header strip with metadata text, dedicated Spotify logo slot and the
+    /// adjacent link-back button. Adjacent boxes keep at least the logo
+    /// exclusion zone (half the rendered icon height).
+    fn header(mut self, margin: i32) -> Self {
+        const FULL_W: i32 = 70;
+        const FULL_H: i32 = 19;
+        const ICON: i32 = 21;
+        let header_y = margin;
+        let available = (self.grid_w - 2 * margin).max(1);
+        let full_gap = exclusion_zone(FULL_H as u32).max(1) as i32 + 1;
+        let icon_gap = exclusion_zone(ICON as u32).max(1) as i32;
+        if available >= FULL_W + 2 * full_gap + 2 {
+            let link_w = 136
+                .min(available.saturating_sub(FULL_W + 2 * full_gap + 1))
+                .max(1);
+            let meta_w = available.saturating_sub(FULL_W + link_w + 2 * full_gap);
+            let logo = Rect::new(margin + meta_w + full_gap, header_y + 2, FULL_W, FULL_H);
+            self.metadata = Rect::new(margin, header_y + 2, meta_w, 20);
+            self.logo = logo;
+            self.link_back = Rect::new(logo.x + FULL_W + full_gap, header_y, link_w, 24);
+        } else if available > ICON + 2 * icon_gap {
+            let link_w = 136
+                .min(available.saturating_sub(ICON + 2 * icon_gap + 1))
+                .max(1);
+            let meta_w = available.saturating_sub(ICON + link_w + 2 * icon_gap);
+            let logo = Rect::new(margin + meta_w + icon_gap, header_y, ICON, ICON);
+            self.metadata = Rect::new(margin, header_y + 2, meta_w, 20);
+            self.logo = logo;
+            self.link_back = Rect::new(logo.x + ICON + icon_gap, header_y, link_w, 24);
+        } else {
+            let link_w = 1.min(available);
+            self.metadata = Rect::new(margin, header_y + 2, 0, 20);
+            self.logo = Rect::new(
+                margin + icon_gap.min(available),
+                header_y,
+                ICON.min(available),
+                ICON.min(available),
+            );
+            self.link_back = Rect::new(
+                margin + icon_gap.min(available) + ICON.min(available) + icon_gap.min(available),
+                header_y,
+                link_w,
+                24,
+            );
+        }
+        self
+    }
+
+    /// Touch keyboard grid: Latin letters, digits, space, hyphen, apostrophe,
+    /// backspace and submit. No Thai or extra punctuation keys.
+    fn keyboard(&mut self, margin: i32, y: i32, height: i32, button_h: i32, gap: i32) -> i32 {
+        let mut chars: Vec<char> = ('a'..='z')
+            .chain('0'..='9')
+            .chain([' ', '-', '\''])
+            .collect();
+        let mut keys: Vec<Hit> = chars.drain(..).map(Hit::Key).collect();
+        keys.push(Hit::Backspace);
+        keys.push(Hit::Submit);
+        let available = self.grid_w - 2 * margin;
+        let cols = (available / 38).clamp(6, 12) as usize;
+        let col_w = ((available - (cols as i32 - 1) * gap) / cols as i32).max(1);
+        let rows = keys.len().div_ceil(cols);
+        let key_h = ((height - (rows as i32 - 1) * gap) / rows as i32)
+            .max(button_h)
+            .max(10);
+        let mut bottom = y;
+        for (index, hit) in keys.into_iter().enumerate() {
+            let col = index % cols;
+            let row = index / cols;
+            let rect = Rect::new(
+                margin + col as i32 * (col_w + gap),
+                y + row as i32 * (key_h + gap),
+                col_w,
+                key_h,
+            );
+            bottom = bottom.max(rect.bottom());
+            self.keys.push((rect, hit));
+        }
+        bottom
+    }
+
+    fn page_row(&mut self, margin: i32, y: i32, height: i32, gap: i32, root: bool, search: bool) {
+        let available = self.grid_w - 2 * margin;
+        let mut buttons: Vec<Hit> = vec![Hit::PagePrev, Hit::PageNext];
+        if search {
+            buttons.push(Hit::PageSize(5));
+            buttons.push(Hit::PageSize(10));
+        }
+        buttons.push(Hit::Back);
+        if root {
+            buttons.push(Hit::PlaybackTab);
+        }
+        let count = buttons.len() as i32;
+        let width = ((available - (count - 1) * gap) / count).max(1);
+        for (index, hit) in buttons.into_iter().enumerate() {
+            let rect = Rect::new(margin + index as i32 * (width + gap), y, width, height);
+            match hit {
+                Hit::PagePrev => self.page_prev = rect,
+                Hit::PageNext => self.page_next = rect,
+                Hit::PageSize(5) => self.page_size_5 = rect,
+                Hit::PageSize(10) => self.page_size_10 = rect,
+                Hit::Back => self.back = rect,
+                Hit::PlaybackTab => self.playback_tab = rect,
+                _ => {}
+            }
+        }
+    }
+
+    fn action_row(&mut self, margin: i32, y: i32, height: i32, gap: i32, hits: &[Hit]) {
+        if hits.is_empty() {
+            return;
+        }
+        let available = self.grid_w - 2 * margin;
+        let count = hits.len() as i32;
+        let width = ((available - (count - 1) * gap) / count).max(1);
+        for (index, hit) in hits.iter().copied().enumerate() {
+            let rect = Rect::new(margin + index as i32 * (width + gap), y, width, height);
+            self.actions.push((rect, hit));
+        }
+    }
+
+    fn item_rows(&mut self, margin: i32, y: i32, count: usize, height: i32, gap: i32) -> i32 {
+        let available = self.grid_w - 2 * margin;
+        for index in 0..count.min(10) {
+            self.items.push(Rect::new(
+                margin,
+                y + index as i32 * (height + gap),
+                available,
+                height,
+            ));
+        }
+        y + count.min(10) as i32 * height + (count.min(10).saturating_sub(1) as i32) * gap
+    }
+
+    /// Construct screen-specific touch geometry. `confirmation` places touch
+    /// Confirm/Cancel buttons in the footer strip when a destructive operation
+    /// is awaiting confirmation.
+    pub fn build(layout: &Layout, screen: &Screen, confirmation: bool) -> Self {
+        let gw = layout.grid_w;
+        let gh = layout.grid_h;
+        let mut screen_layout = Self::empty(gw, gh);
+        if matches!(screen, Screen::Playback | Screen::Idle) {
+            screen_layout.logo = layout.logo;
+            screen_layout.link_back = layout.link_back;
+            screen_layout.playback_tabs = layout.playback_tabs;
+            let status = layout.status;
+            let footer_y = layout.grid_h - 24;
+            if matches!(screen, Screen::Idle) {
+                // Split the Status strip before the logo slot. Keep the usual
+                // 40 px Logout and 4 px gaps when room permits; pack smaller
+                // buttons inside narrow strips so every box stays disjoint.
+                let strip = status.w.max(1);
+                let (gap, logout_w, pair_w, dash_w, logout_x) = if strip >= 50 {
+                    let logout_w = 40.min(strip);
+                    let left_w = strip - logout_w - 4;
+                    (
+                        4,
+                        logout_w,
+                        (left_w - 4) / 2,
+                        left_w - ((left_w - 4) / 2) - 4,
+                        status.x + strip - logout_w,
+                    )
+                } else if strip >= 6 {
+                    let gap = 1;
+                    let logout_w = strip.saturating_sub(2 + 2 * gap).clamp(1, 40);
+                    let left_w = strip.saturating_sub(logout_w + gap);
+                    (
+                        gap,
+                        logout_w,
+                        (left_w - gap) / 2,
+                        left_w - ((left_w - gap) / 2) - gap,
+                        status.x + strip - logout_w,
+                    )
+                } else {
+                    let gap = 0;
+                    let logout_w = strip.saturating_sub(2).clamp(1, 40);
+                    let left_w = strip.saturating_sub(logout_w);
+                    (
+                        gap,
+                        logout_w,
+                        (left_w - gap) / 2,
+                        left_w - ((left_w - gap) / 2) - gap,
+                        status.x + strip - logout_w,
+                    )
+                };
+                screen_layout.logout = Rect::new(logout_x, footer_y, logout_w, 24);
+                if strip >= 3 {
+                    screen_layout.pair = Rect::new(status.x, footer_y, pair_w.max(1), 24);
+                    screen_layout.dashboard =
+                        Rect::new(status.x + pair_w.max(1) + gap, footer_y, dash_w.max(1), 24);
+                } else {
+                    screen_layout.pair = Rect::new(0, 0, 0, 0);
+                    screen_layout.dashboard = Rect::new(0, 0, 0, 0);
+                }
+            } else {
+                let logout_w = 40.min(status.w);
+                screen_layout.logout =
+                    Rect::new(status.x + status.w - logout_w, footer_y, logout_w, 24);
+            }
+        } else {
+            let margin = (gw.min(gh) / 30).max(8);
+            screen_layout = screen_layout.header(margin);
+            if confirmation {
+                let available = gw - 2 * margin;
+                let gap = 4;
+                let width = ((available - gap) / 2).max(1);
+                screen_layout.confirm = Rect::new(margin, gh - 14, width, 14);
+                screen_layout.logout = Rect::new(0, 0, 0, 0);
+                screen_layout.confirm_cancel =
+                    Rect::new(margin + width + gap, gh - 14, width.max(1), 14);
+            }
+            let header_bottom = margin + 24;
+            let body_y = header_bottom + exclusion_zone(19) as i32;
+            let browse = matches!(screen, Screen::Browse(_));
+            let footer_h = if browse || confirmation { 14 } else { 0 };
+            let bottom = gh - margin - footer_h;
+            if browse && !confirmation {
+                let available = gw - 2 * margin;
+                screen_layout.logout =
+                    Rect::new(margin, gh - footer_h, (available / 3).max(1), footer_h);
+            }
+            let available_h = bottom.saturating_sub(body_y).max(1);
+            let compact = available_h < 330;
+            let compact_h = if compact { 10 } else { 16 };
+            let button_h = if compact { compact_h } else { 24 };
+            let gap = if compact { 2 } else { 4 };
+            let item_h = compact_h.max(10);
+            let item_gap = 1;
+            let mut y = body_y;
+            match screen {
+                Screen::SignIn => {
+                    screen_layout.instruction =
+                        Rect::new(margin, y, gw - 2 * margin, if compact { 36 } else { 50 });
+                    let row_y = screen_layout.instruction.bottom() + gap;
+                    let available = gw - 2 * margin;
+                    let button_w = ((available - gap) / 2).max(1);
+                    screen_layout.sign_in = Rect::new(margin, row_y, button_w, button_h);
+                    screen_layout.dashboard =
+                        Rect::new(margin + button_w + gap, row_y, button_w, button_h);
+                }
+                Screen::Pairing => {
+                    screen_layout.instruction =
+                        Rect::new(margin, y, gw - 2 * margin, if compact { 36 } else { 70 });
+                    let row_y = screen_layout.instruction.bottom() + gap;
+                    let available = gw - 2 * margin;
+                    screen_layout.cancel_pair =
+                        Rect::new(margin, row_y, ((available - gap) / 2).max(1), button_h);
+                }
+                Screen::Browse(view) => {
+                    let root = matches!(
+                        view,
+                        BrowseView::Search { .. }
+                            | BrowseView::Library { .. }
+                            | BrowseView::Queue { .. }
+                    );
+                    let search = matches!(view, BrowseView::Search { .. });
+                    let tabs_y = y;
+                    let available = gw - 2 * margin;
+                    screen_layout.tabs = {
+                        let tab_gap = 4;
+                        let width = ((available - 2 * tab_gap) / 3).max(1);
+                        [
+                            Rect::new(margin, tabs_y, width, button_h),
+                            Rect::new(margin + width + tab_gap, tabs_y, width, button_h),
+                            Rect::new(margin + 2 * (width + tab_gap), tabs_y, width, button_h),
+                        ]
+                    };
+                    if root {
+                        y = tabs_y + button_h + gap;
+                        let show_kinds =
+                            matches!(view, BrowseView::Search { .. } | BrowseView::Library { .. });
+                        if show_kinds {
+                            let kinds_gap = 4;
+                            let width = ((available - 3 * kinds_gap) / 4).max(1);
+                            screen_layout.kinds = std::array::from_fn(|i| {
+                                Rect::new(
+                                    margin + i as i32 * (width + kinds_gap),
+                                    y,
+                                    width,
+                                    button_h,
+                                )
+                            });
+                            y += button_h + gap;
+                        }
+                        if search {
+                            let tag_gap = 4;
+                            let width = ((available - tag_gap) / 2).max(1);
+                            screen_layout.tags = [
+                                Rect::new(margin, y, width, button_h),
+                                Rect::new(margin + width + tag_gap, y, width, button_h),
+                            ];
+                            y += button_h + gap;
+                            let remaining = bottom.saturating_sub(y);
+                            let keys_h = remaining
+                                .saturating_sub(item_h * 10 + 9 + compact_h + gap * 2)
+                                .max(20);
+                            let keys_bottom =
+                                screen_layout.keyboard(margin, y, keys_h, compact_h, item_gap);
+                            y = keys_bottom + gap;
+                        }
+                        let item_count = match view {
+                            BrowseView::Search { page, .. } => page.items.len(),
+                            BrowseView::Library { data, .. } => data.items.len(),
+                            BrowseView::Queue { items, .. } => items.len(),
+                            _ => 0,
+                        };
+                        y = screen_layout.item_rows(margin, y, item_count, item_h, item_gap) + gap;
+                        screen_layout.page_row(margin, y, compact_h, gap, true, search);
+                    } else {
+                        y = tabs_y + button_h + gap;
+                        match view {
+                            BrowseView::Album { tracks, album, .. } => {
+                                let cover = if compact { 64 } else { 96 };
+                                screen_layout.cover = Rect::new(margin, y, cover, cover);
+                                let items_y = screen_layout.cover.bottom() + gap.max(2);
+                                let items_end = screen_layout.item_rows(
+                                    margin,
+                                    items_y,
+                                    tracks.items.len(),
+                                    item_h,
+                                    item_gap,
+                                );
+                                let actions_y = items_end + gap;
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    compact_h,
+                                    gap,
+                                    &[Hit::AlbumPlay, Hit::AlbumSaveToggle, Hit::AlbumRemoveToggle],
+                                );
+                                screen_layout.page_row(
+                                    margin,
+                                    actions_y + compact_h + gap,
+                                    compact_h,
+                                    gap,
+                                    false,
+                                    false,
+                                );
+                                if album.is_none() {
+                                    screen_layout.cover = Rect::new(0, 0, 0, 0);
+                                }
+                            }
+                            BrowseView::Artist { albums, artist, .. } => {
+                                let cover = if compact { 64 } else { 96 };
+                                screen_layout.cover = Rect::new(margin, y, cover, cover);
+                                let items_y = screen_layout.cover.bottom() + gap.max(2);
+                                let items_end = screen_layout.item_rows(
+                                    margin,
+                                    items_y,
+                                    albums.items.len(),
+                                    item_h,
+                                    item_gap,
+                                );
+                                let actions_y = items_end + gap;
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    compact_h,
+                                    gap,
+                                    &[Hit::ArtistFollowToggle, Hit::ArtistUnfollowToggle],
+                                );
+                                screen_layout.page_row(
+                                    margin,
+                                    actions_y + compact_h + gap,
+                                    compact_h,
+                                    gap,
+                                    false,
+                                    false,
+                                );
+                                if artist.is_none() {
+                                    screen_layout.cover = Rect::new(0, 0, 0, 0);
+                                }
+                            }
+                            BrowseView::Playlist { detail, .. } => {
+                                let cover = if compact { 64 } else { 96 };
+                                let cover_y = tabs_y + button_h + gap;
+                                screen_layout.cover = Rect::new(margin, cover_y, cover, cover);
+                                let items_y = screen_layout.cover.bottom() + gap.max(2);
+                                let item_len = detail.items.items.len().min(10) as i32;
+                                let count = detail.items.items.len().min(5) as i32;
+                                let footer_limit = gh - footer_h;
+                                let estimated_items_end = items_y
+                                    + item_len * item_h
+                                    + item_len.saturating_sub(1) * item_gap;
+                                let estimated_bottom = if count > 0 {
+                                    estimated_items_end + 5 * compact_h + 5 * gap
+                                } else {
+                                    estimated_items_end + 2 * compact_h + 2 * gap
+                                };
+                                let (play_h, play_gap, play_item_h) =
+                                    if estimated_bottom > footer_limit {
+                                        if compact {
+                                            (8, 1, 8)
+                                        } else {
+                                            (compact_h, 2, item_h)
+                                        }
+                                    } else {
+                                        (compact_h, gap, item_h)
+                                    };
+                                let items_y = screen_layout.cover.bottom() + play_gap.max(2);
+                                let items_end = screen_layout.item_rows(
+                                    margin,
+                                    items_y,
+                                    detail.items.items.len(),
+                                    play_item_h,
+                                    item_gap,
+                                );
+                                let actions_y = items_end + play_gap;
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    play_h,
+                                    play_gap,
+                                    &[
+                                        Hit::PlaylistPlay,
+                                        Hit::PlaylistSaveToggle,
+                                        Hit::PlaylistRemoveToggle,
+                                        Hit::PlaylistEdit,
+                                        Hit::PlaylistDelete,
+                                        Hit::PlaylistClear,
+                                    ],
+                                );
+                                let per_item_y = actions_y + play_h + play_gap;
+                                if count > 0 {
+                                    let width = if count > 1 {
+                                        ((gw - 2 * margin - (count - 1) * play_gap) / count).max(1)
+                                    } else {
+                                        (gw - 2 * margin).max(1)
+                                    };
+                                    for row in 0..3 {
+                                        for index in 0..count {
+                                            let hit = match row {
+                                                0 => Hit::PlaylistItemMoveUp(index as usize),
+                                                1 => Hit::PlaylistItemMoveDown(index as usize),
+                                                _ => Hit::PlaylistItemRemove(index as usize),
+                                            };
+                                            let rect = Rect::new(
+                                                margin + index * (width + play_gap),
+                                                per_item_y + row * (play_h + play_gap),
+                                                width,
+                                                play_h,
+                                            );
+                                            screen_layout.actions.push((rect, hit));
+                                        }
+                                    }
+                                    let page_y = per_item_y + 3 * play_h + 2 * play_gap + play_gap;
+                                    screen_layout
+                                        .page_row(margin, page_y, play_h, play_gap, false, false);
+                                } else {
+                                    screen_layout.page_row(
+                                        margin, per_item_y, play_h, play_gap, false, false,
+                                    );
+                                }
+                            }
+                            BrowseView::TrackDetail { .. } => {
+                                let cover = if compact { 64 } else { 96 };
+                                screen_layout.cover = Rect::new(margin, y, cover, cover);
+                                let actions_y = screen_layout.cover.bottom() + gap.max(2);
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    compact_h,
+                                    gap,
+                                    &[
+                                        Hit::TrackPlay,
+                                        Hit::TrackQueue,
+                                        Hit::TrackSaveToggle,
+                                        Hit::TrackRemoveToggle,
+                                        Hit::TrackAddPlaylist,
+                                    ],
+                                );
+                                screen_layout.page_row(
+                                    margin,
+                                    actions_y + compact_h + gap,
+                                    compact_h,
+                                    gap,
+                                    false,
+                                    false,
+                                );
+                            }
+                            BrowseView::OwnPlaylistsPicker { data, .. } => {
+                                let items_end = screen_layout.item_rows(
+                                    margin,
+                                    y,
+                                    data.items.len(),
+                                    item_h,
+                                    item_gap,
+                                );
+                                let actions_y = items_end + gap;
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    compact_h,
+                                    gap,
+                                    &[Hit::CreatePlaylist],
+                                );
+                                let count = data.items.len().min(5) as i32;
+                                if count > 0 {
+                                    let width =
+                                        ((gw - 2 * margin - (count - 1) * gap) / count).max(1);
+                                    for index in 0..count {
+                                        screen_layout.actions.push((
+                                            Rect::new(
+                                                margin + index * (width + gap),
+                                                actions_y + compact_h + gap,
+                                                width,
+                                                compact_h,
+                                            ),
+                                            Hit::EditOwnPlaylist(index as usize),
+                                        ));
+                                    }
+                                    screen_layout.page_row(
+                                        margin,
+                                        actions_y + 2 * compact_h + gap + gap,
+                                        compact_h,
+                                        gap,
+                                        false,
+                                        false,
+                                    );
+                                } else {
+                                    screen_layout.page_row(
+                                        margin,
+                                        actions_y + compact_h + gap,
+                                        compact_h,
+                                        gap,
+                                        false,
+                                        false,
+                                    );
+                                }
+                            }
+                            BrowseView::PlaylistEditor(_) => {
+                                screen_layout.instruction =
+                                    Rect::new(margin, y, gw - 2 * margin, compact_h + 14);
+                                let actions_y = screen_layout.instruction.bottom() + gap;
+                                screen_layout.action_row(
+                                    margin,
+                                    actions_y,
+                                    compact_h,
+                                    gap,
+                                    &[
+                                        Hit::EditorName,
+                                        Hit::EditorDescription,
+                                        Hit::TogglePublic,
+                                        Hit::ToggleCollaborative,
+                                    ],
+                                );
+                                screen_layout.back = Rect::new(
+                                    margin,
+                                    actions_y + compact_h + gap,
+                                    ((gw - 2 * margin - gap) / 2).max(1),
+                                    compact_h,
+                                );
+                                let keys_y = screen_layout.back.bottom() + gap;
+                                let remaining = bottom.saturating_sub(keys_y + compact_h);
+                                screen_layout.keyboard(
+                                    margin,
+                                    keys_y,
+                                    remaining.max(40),
+                                    compact_h,
+                                    item_gap,
+                                );
+                            }
+                            BrowseView::Search { .. }
+                            | BrowseView::Library { .. }
+                            | BrowseView::Queue { .. } => {}
+                        }
+                    }
+                }
+                Screen::Idle | Screen::Playback => {}
+            }
+        }
+        screen_layout
+    }
+
+    /// Touch hit at `(x, y)` in Fat Pixels.
+    pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let contained = |rect: Rect, hit: Hit| rect.contains(x, y).then_some(hit);
+        if let Some(hit) = contained(self.confirm_cancel, Hit::ConfirmCancel) {
+            return Some(hit);
+        }
+        if let Some(hit) = contained(self.confirm, Hit::Confirm) {
+            return Some(hit);
+        }
+        for rect in self.items.iter().enumerate() {
+            if let Some(hit) = contained(*rect.1, Hit::BrowseItem(rect.0)) {
+                return Some(hit);
+            }
+        }
+        for &(rect, hit) in &self.keys {
+            if let Some(hit) = contained(rect, hit) {
+                return Some(hit);
+            }
+        }
+        for &(rect, hit) in &self.actions {
+            if let Some(hit) = contained(rect, hit) {
+                return Some(hit);
+            }
+        }
+        for (rect, hit) in [
+            (self.sign_in, Hit::SignIn),
+            (self.logout, Hit::Logout),
+            (self.pair, Hit::Pair),
+            (self.cancel_pair, Hit::CancelPair),
+            (self.dashboard, Hit::Dashboard),
+            (self.link_back, Hit::LinkBack),
+            (self.back, Hit::Back),
+            (self.page_prev, Hit::PagePrev),
+            (self.page_next, Hit::PageNext),
+            (self.page_size_5, Hit::PageSize(5)),
+            (self.page_size_10, Hit::PageSize(10)),
+            (self.playback_tab, Hit::PlaybackTab),
+            (self.tabs[0], Hit::BrowseTab(BrowseTab::Search)),
+            (self.tabs[1], Hit::BrowseTab(BrowseTab::Library)),
+            (self.tabs[2], Hit::BrowseTab(BrowseTab::Queue)),
+            (self.kinds[0], Hit::MusicTab(MusicKind::Track)),
+            (self.kinds[1], Hit::MusicTab(MusicKind::Album)),
+            (self.kinds[2], Hit::MusicTab(MusicKind::Artist)),
+            (self.kinds[3], Hit::MusicTab(MusicKind::Playlist)),
+            (self.tags[0], Hit::TagNew),
+            (self.tags[1], Hit::TagHipster),
+            (self.playback_tabs[0], Hit::BrowseTab(BrowseTab::Search)),
+            (self.playback_tabs[1], Hit::BrowseTab(BrowseTab::Library)),
+            (self.playback_tabs[2], Hit::BrowseTab(BrowseTab::Queue)),
+        ] {
+            if rect.contains(x, y) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
+impl Layout {
+    /// Screen-specific touch geometry for this Canvas layout.
+    pub fn screen_layout(&self, screen: &Screen, confirmation: bool) -> ScreenLayout {
+        ScreenLayout::build(self, screen, confirmation)
+    }
+
+    /// What a point in Fat Pixels touches on the playback Canvas.
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         let at = |r: Rect| r.contains(x, y);
         if at(self.prev) {
@@ -332,6 +1197,17 @@ impl Layout {
             Some(Hit::Repeat)
         } else if at(self.hp) {
             Some(Hit::Hp)
+        } else if self.link_back.contains(x, y) {
+            Some(Hit::LinkBack)
+        } else if let Some((tab, _)) = [
+            (BrowseTab::Search, self.playback_tabs[0]),
+            (BrowseTab::Library, self.playback_tabs[1]),
+            (BrowseTab::Queue, self.playback_tabs[2]),
+        ]
+        .into_iter()
+        .find(|(_, rect)| rect.contains(x, y))
+        {
+            Some(Hit::BrowseTab(tab))
         } else {
             None
         }
@@ -465,5 +1341,256 @@ mod tests {
         assert_eq!(Layout::bar_fill(bar, 0.5, 2), Rect::new(12, 12, 48, 16));
         assert_eq!(Layout::bar_fill(bar, 2.0, 2).right(), 108);
         assert_eq!(Layout::bar_fill(bar, -1.0, 2).w, 0);
+    }
+
+    fn screen_boxes(sl: &ScreenLayout) -> Vec<Rect> {
+        let mut boxes = vec![
+            sl.metadata,
+            sl.logo,
+            sl.link_back,
+            sl.page_prev,
+            sl.page_next,
+            sl.page_size_5,
+            sl.page_size_10,
+            sl.back,
+            sl.confirm,
+            sl.confirm_cancel,
+            sl.sign_in,
+            sl.logout,
+            sl.pair,
+            sl.dashboard,
+            sl.cancel_pair,
+            sl.instruction,
+            sl.notice,
+            sl.cover,
+            sl.playback_tab,
+        ];
+        boxes.extend(sl.tabs);
+        boxes.extend(sl.kinds);
+        boxes.extend(sl.tags);
+        boxes.extend(sl.playback_tabs);
+        boxes.extend(sl.keys.iter().map(|(rect, _)| *rect));
+        boxes.extend(sl.items.iter().copied());
+        boxes.extend(sl.actions.iter().map(|(rect, _)| *rect));
+        boxes.retain(|rect| rect.w > 0 && rect.h > 0);
+        boxes
+    }
+
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    fn logo_expanded(slot: Rect) -> Option<Rect> {
+        let variant = crate::spotify::branding::logo_variant_for_slot(slot)?;
+        let zone = match variant {
+            crate::spotify::branding::LogoVariant::Full => {
+                crate::spotify::branding::exclusion_zone(19) as i32
+            }
+            crate::spotify::branding::LogoVariant::Icon => {
+                crate::spotify::branding::exclusion_zone(21) as i32
+            }
+        };
+        Some(Rect::new(
+            slot.x - zone,
+            slot.y - zone,
+            slot.w + 2 * zone,
+            slot.h + 2 * zone,
+        ))
+    }
+
+    fn screen_fixtures() -> Vec<crate::model::Screen> {
+        use crate::model::{BrowseView, PlaylistEditor, Screen};
+        use crate::spotify::web::{MusicKind, PlaylistDetail, SearchTags, WebItem, WebPage};
+        let item = WebItem::default();
+        let page = |count| WebPage {
+            items: vec![item.clone(); count],
+            has_next: false,
+        };
+        vec![
+            Screen::SignIn,
+            Screen::Pairing,
+            Screen::Playback,
+            Screen::Idle,
+            Screen::Browse(BrowseView::Search {
+                kind: MusicKind::Track,
+                query: "q".into(),
+                tags: SearchTags {
+                    new: true,
+                    hipster: true,
+                },
+                limit: 10,
+                offset: 990,
+                page: page(10),
+            }),
+            Screen::Browse(BrowseView::Library {
+                kind: MusicKind::Track,
+                page: 9,
+                limit: 10,
+                data: page(10),
+            }),
+            Screen::Browse(BrowseView::Queue {
+                page: 1,
+                limit: 10,
+                items: vec![item.clone(); 10],
+                has_next: true,
+            }),
+            Screen::Browse(BrowseView::Album {
+                album_id: "album".into(),
+                page: 0,
+                limit: 10,
+                tracks: page(10),
+                album: Some(item.clone()),
+            }),
+            Screen::Browse(BrowseView::Artist {
+                artist_id: "artist".into(),
+                page: 0,
+                limit: 10,
+                albums: page(10),
+                artist: Some(item.clone()),
+            }),
+            Screen::Browse(BrowseView::Playlist {
+                playlist_id: "playlist".into(),
+                page: 0,
+                limit: 10,
+                detail: PlaylistDetail {
+                    playlist: item.clone(),
+                    snapshot_id: Some("snapshot".into()),
+                    items: page(10),
+                    total_items: Some(10),
+                },
+            }),
+            Screen::Browse(BrowseView::TrackDetail {
+                track: item.clone(),
+            }),
+            Screen::Browse(BrowseView::OwnPlaylistsPicker {
+                page: 0,
+                limit: 10,
+                data: page(10),
+            }),
+            Screen::Browse(BrowseView::PlaylistEditor(PlaylistEditor::create())),
+        ]
+    }
+
+    #[test]
+    fn every_screen_box_stays_inside_disjoint_and_clear_of_logos() {
+        let corpus = [
+            (2560, 720, 2),
+            (5120, 1440, 2),
+            (3840, 2160, 3),
+            (1920, 1080, 2),
+            (2880, 1800, 2),
+            (3440, 1440, 2),
+            (1402, 1708, 2),
+            (700, 900, 2),
+            (480, 800, 1),
+            (960, 540, 2),
+        ];
+        for (w, h, sc) in corpus {
+            let l = Layout::build(w, h, sc);
+            let playback_boxes = [
+                l.title,
+                l.artist,
+                l.album,
+                l.hp,
+                l.time_left,
+                l.time_right,
+                l.xp,
+                l.level_left,
+                l.level_right,
+                l.prev,
+                l.play,
+                l.next,
+                l.shuffle,
+                l.repeat,
+                l.viz,
+                l.clock,
+                l.date,
+                l.zones,
+                l.status,
+            ];
+            if let Some(expanded) = logo_expanded(l.logo) {
+                for rect in playback_boxes {
+                    assert!(
+                        !overlap(expanded, rect),
+                        "{w}x{h}: footer logo exclusion overlaps {rect:?}"
+                    );
+                }
+            }
+            for screen in screen_fixtures() {
+                for confirmation in [false, true] {
+                    let sl = l.screen_layout(&screen, confirmation);
+                    let boxes = screen_boxes(&sl);
+                    for (index, a) in boxes.iter().copied().enumerate() {
+                        assert!(
+                            a.x >= 0
+                                && a.y >= 0
+                                && a.right() <= sl.grid_w
+                                && a.bottom() <= sl.grid_h,
+                            "{w}x{h}: screen {screen:?} confirmation={confirmation} box {index} {a:?} outside {}x{}",
+                            sl.grid_w,
+                            sl.grid_h
+                        );
+                        for b in &boxes[index + 1..] {
+                            assert!(
+                                !overlap(a, *b),
+                                "{w}x{h}: screen {screen:?} confirmation={confirmation} overlap {a:?} {b:?}"
+                            );
+                        }
+                    }
+                    assert!(
+                        crate::spotify::branding::logo_variant_for_slot(sl.logo).is_some(),
+                        "{w}x{h}: screen {screen:?} lacks usable logo slot {:?}",
+                        sl.logo
+                    );
+                    if let Some(expanded) = logo_expanded(sl.logo) {
+                        for rect in boxes.iter().copied().filter(|rect| *rect != sl.logo) {
+                            assert!(
+                                !overlap(expanded, rect),
+                                "{w}x{h}: screen {screen:?} logo exclusion overlaps {rect:?}"
+                            );
+                        }
+                        if matches!(
+                            screen,
+                            crate::model::Screen::Playback | crate::model::Screen::Idle
+                        ) {
+                            for rect in playback_boxes {
+                                assert!(
+                                    !overlap(expanded, rect),
+                                    "{w}x{h}: screen {screen:?} footer logo exclusion overlaps {rect:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_strips_fall_back_to_the_official_icon_slot() {
+        let (status, logo, link) = footer_rects(0, 120, 270, 120, 136);
+        assert_eq!(logo, Rect::new(31, 249, 21, 21));
+        assert_eq!(status.w, 20);
+        assert_eq!(logo.x - status.right(), exclusion_zone(21) as i32);
+        assert_eq!(link.x - logo.right(), exclusion_zone(21) as i32);
+        assert_eq!(
+            crate::spotify::branding::logo_variant_for_slot(logo),
+            Some(crate::spotify::branding::LogoVariant::Icon)
+        );
+        let header = ScreenLayout::empty(100, 270).header(8);
+        assert_eq!(header.logo.w, 21);
+        assert_eq!(header.logo.h, 21);
+        assert_eq!(
+            header.logo.x - header.metadata.right(),
+            exclusion_zone(21) as i32
+        );
+        assert_eq!(
+            header.link_back.x - header.logo.right(),
+            exclusion_zone(21) as i32
+        );
+        assert_eq!(
+            crate::spotify::branding::logo_variant_for_slot(header.logo),
+            Some(crate::spotify::branding::LogoVariant::Icon)
+        );
     }
 }

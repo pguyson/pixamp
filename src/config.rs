@@ -8,30 +8,44 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::mpris::DEFAULT_PRIORITY;
-
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     /// A substring of the Host Monitor's description, for example `XENEON EDGE`.
     pub monitor: String,
-    pub player: Player,
+    pub spotify: Spotify,
     pub status: Status,
     pub clock: Clock,
     pub idle: Idle,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Player {
-    /// Bus names after `org.mpris.MediaPlayer2.`, most wanted first.
-    pub priority: Vec<String>,
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Bitrate {
+    #[default]
+    High,
+    Normal,
 }
 
-impl Default for Player {
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Spotify {
+    /// Whether this instance may be the Playback Owner on this host.
+    pub playback: bool,
+    pub bitrate: Bitrate,
+    /// This account's Spotify Developer Dashboard Personal-tier Client ID.
+    pub client_id: Option<String>,
+    /// Spotify Soloist executable; `None` searches `PATH` for `soloist`.
+    pub soloist_bin: Option<String>,
+}
+
+impl Default for Spotify {
     fn default() -> Self {
-        Player {
-            priority: DEFAULT_PRIORITY.iter().map(|s| s.to_string()).collect(),
+        Spotify {
+            playback: true,
+            bitrate: Bitrate::High,
+            client_id: None,
+            soloist_bin: None,
         }
     }
 }
@@ -80,7 +94,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             monitor: "XENEON EDGE".to_string(),
-            player: Player::default(),
+            spotify: Spotify::default(),
             status: Status::default(),
             clock: Clock::default(),
             idle: Idle::default(),
@@ -89,6 +103,31 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Owner-only Spotify state directory shared by Pixamp instances on this host.
+    pub fn spotify_state_dir(&self) -> PathBuf {
+        spotify_state_dir()
+    }
+
+    pub fn account_path(&self) -> PathBuf {
+        account_path()
+    }
+
+    pub fn device_id_path(&self) -> PathBuf {
+        device_id_path()
+    }
+
+    pub fn owner_lock_path(&self) -> PathBuf {
+        owner_lock_path()
+    }
+
+    pub fn soloist_data_dir(&self) -> PathBuf {
+        soloist_data_dir()
+    }
+
+    pub fn soloist_cache_dir(&self) -> PathBuf {
+        soloist_cache_dir()
+    }
+
     /// Read the config. A missing file is the default; anything else wrong is
     /// an error that names the file and the problem.
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -170,6 +209,44 @@ fn state_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".local/state"))
 }
 
+pub fn cache_home() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(|| PathBuf::from(".cache"))
+}
+
+/// Owner-only Spotify state shared by Pixamp instances on this host.
+pub fn spotify_state_dir() -> PathBuf {
+    state_home().join("pixamp").join("spotify")
+}
+
+/// Pixamp-owned Soloist data directory.
+pub fn soloist_data_dir() -> PathBuf {
+    state_home().join("pixamp").join("soloist")
+}
+
+/// Pixamp-owned Soloist cache directory.
+pub fn soloist_cache_dir() -> PathBuf {
+    cache_home().join("pixamp").join("soloist")
+}
+
+/// Account token file, mode 0600 inside the Spotify state directory.
+pub fn account_path() -> PathBuf {
+    spotify_state_dir().join("account.json")
+}
+
+/// Persistent Spotify Device identifier file.
+pub fn device_id_path() -> PathBuf {
+    spotify_state_dir().join("device_id")
+}
+
+/// Playback Owner lock file.
+pub fn owner_lock_path() -> PathBuf {
+    spotify_state_dir().join("owner.lock")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,23 +256,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::load(&dir.path().join("config.toml")).unwrap();
         assert_eq!(cfg, Config::default());
-        assert_eq!(cfg.player.priority, DEFAULT_PRIORITY);
+        assert!(cfg.spotify.playback);
+        assert_eq!(cfg.spotify.bitrate, Bitrate::High);
     }
 
     #[test]
-    fn full_file_and_invalid_file() {
+    fn full_file_invalid_file_and_legacy_player_priority_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "monitor = \"Odyssey\"\n[player]\npriority = [\"spotify\"]\n[idle]\ndim_minutes = 2\n",
+            "monitor = \"Odyssey\"\n[player]\npriority = [\"spotify\"]\n[spotify]\nplayback = false\nbitrate = \"normal\"\nclient_id = \"cid\"\nsoloist_bin = \"soloist-custom\"\n[idle]\ndim_minutes = 2\n",
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.monitor, "Odyssey");
-        assert_eq!(cfg.player.priority, vec!["spotify".to_string()]);
+        assert_eq!(cfg.spotify.client_id.as_deref(), Some("cid"));
+        assert_eq!(cfg.spotify.soloist_bin.as_deref(), Some("soloist-custom"));
+        assert!(!cfg.spotify.playback);
+        assert_eq!(cfg.spotify.bitrate, Bitrate::Normal);
         assert_eq!(cfg.idle.dim_minutes, 2);
         std::fs::write(&path, "monitor = 5\n").unwrap();
+        assert!(Config::load(&path).unwrap_err().contains("config.toml"));
+        std::fs::write(&path, "[spotify]\nbitrate = \"very_high\"\n").unwrap();
         assert!(Config::load(&path).unwrap_err().contains("config.toml"));
     }
 

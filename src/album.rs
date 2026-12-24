@@ -1,15 +1,18 @@
-//! **Album Art**: loading a cover and turning it into a small pixel image.
+//! **Album Art**: loading Spotify cover art and reducing it to the Pixel Canvas
+//! grid in its original colours, without palette reduction or Bayer dithering.
 //!
-//! The cover keeps its own colours (about sixteen, found by median cut) and is
-//! dithered with a 4x4 Bayer matrix, so it stays recognisable on a monochrome
-//! theme while the interface around it follows the Theme.
+//! Covers stay square and uncropped; only vinyl grooves/body spin around a
+//! static label. The cover cache is bounded to a 30-day TTL and 100 MiB and is
+//! cleared on logout.
 
+#[cfg(test)]
+use std::fs::FileTimes;
 use std::hash::{Hash, Hasher};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
-use palette::{IntoColor, Oklab, Srgb};
 
 /// A square pixel image in its own colours, ready to blit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,28 +25,19 @@ pub struct Art {
 /// The edge length in Fat Pixels that covers are reduced to.
 pub const ART_SIZE: u32 = 64;
 
-/// Palette entries found by median cut.
-const PALETTE_SIZE: usize = 16;
-
-/// Pixels with less alpha than this take no part in the palette and stay
-/// transparent in the output.
-const TRANSPARENT: u8 = 8;
-
-/// The Bayer offset is this fraction of the palette's spread.
-const DITHER_FRACTION: f32 = 0.05;
+/// Album Art cache freshness window.
+pub const ART_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Album Art cache total-size cap (100 MiB).
+pub const ART_CACHE_LIMIT: u64 = 100 * 1024 * 1024;
 
 /// Blocking HTTPS fetch: total deadline per cover.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Blocking HTTPS fetch: largest cover body accepted.
 const FETCH_LIMIT: u64 = 8 * 1024 * 1024;
-
-/// 4x4 Bayer matrix in 0..16, the classical row-swapped order.
-const BAYER: [[f32; 4]; 4] = [
-    [0.0, 8.0, 2.0, 10.0],
-    [12.0, 4.0, 14.0, 6.0],
-    [3.0, 11.0, 1.0, 9.0],
-    [15.0, 7.0, 13.0, 5.0],
-];
+/// Bounded decode: largest accepted cover dimension.
+const DECODE_MAX_DIMENSION: u32 = 4096;
+/// Bounded decode: largest decoder allocation budget.
+const DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// An eighth note, 9 wide and 12 tall. Each digit is an ink strength of the
 /// placeholder ramp, `1` faintest to `4` strongest; spaces stay transparent.
@@ -62,56 +56,34 @@ const NOTE: [&str; 12] = [
     " 4321    ",
 ];
 
-/// Turn encoded image bytes (PNG, JPEG or WebP) into [`Art`]: decode, downscale
-/// to `size` with a triangle filter, cut to 16 colours by median cut in Oklab,
-/// and dither with a 4x4 Bayer matrix. Fails only if the bytes are not an image.
+/// Turn encoded image bytes (PNG, JPEG or WebP) into [`Art`]: decode with
+/// bounded dimensions/allocation and downsample only onto the `size` Pixel
+/// Canvas grid, preserving original RGBA colours and alpha. No palette cut or
+/// dithering is applied. Fails only if the bytes are not a decodable image.
 pub fn decode(bytes: &[u8], size: u32) -> anyhow::Result<Art> {
     if size == 0 {
         bail!("art size must be at least one pixel");
     }
-    let img = image::load_from_memory(bytes).context("not a decodable image")?;
-    let resized = img.resize_exact(size, size, image::imageops::FilterType::Triangle);
-    let rgba = resized.to_rgba8();
-
-    let n = size as usize;
-    let mut labs = vec![Oklab::new(0.0, 0.0, 0.0); n * n];
-    let mut samples = Vec::with_capacity(n * n);
-    for (i, px) in rgba.pixels().enumerate() {
-        let [r, g, b, a] = px.0;
-        if a < TRANSPARENT {
-            continue;
-        }
-        let lab: Oklab = Srgb::new(r, g, b).into_format::<f32>().into_color();
-        labs[i] = lab;
-        samples.push(lab);
-    }
-
-    let palette = median_cut(&samples, PALETTE_SIZE);
-    let spread = palette_spread(&palette);
-
-    let mut px = Vec::with_capacity(n * n);
-    for (i, decoded) in rgba.pixels().enumerate() {
-        let [_, _, _, a] = decoded.0;
-        if a < TRANSPARENT {
-            px.push([0, 0, 0, 0]);
-            continue;
-        }
-        let (x, y) = (i % n, i / n);
-        let offset = (BAYER[y % 4][x % 4] - 7.5) / 16.0 * spread * DITHER_FRACTION;
-        let lab = labs[i];
-        let ink = nearest(
-            &palette,
-            Oklab::new(lab.l + offset, lab.a + offset, lab.b + offset),
-        );
-        px.push([ink[0], ink[1], ink[2], a]);
-    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("not a decodable image")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(DECODE_MAX_DIMENSION);
+    limits.max_image_height = Some(DECODE_MAX_DIMENSION);
+    limits.max_alloc = Some(DECODE_MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().context("not a decodable image")?;
+    let rgba = img
+        .resize_exact(size, size, image::imageops::FilterType::Nearest)
+        .to_rgba8();
+    let px: Vec<[u8; 4]> = rgba.pixels().map(|pixel| pixel.0).collect();
     Ok(Art { size, px })
 }
 
-/// The cover at `url`, which is an MPRIS `mpris:artUrl`: a `file://` path is
-/// read from disk, an `http(s)://` URL is fetched (10 s timeout, 8 MiB at most)
-/// through [`fetch`]. Fetched bytes are cached under `~/.cache/pixamp/art/` by
-/// [`cache_path`]; a cached copy is used when the network fails.
+/// The cover at `url`: a `file://` path is read from disk, an `http(s)://` URL
+/// is fetched (10 s timeout, 8 MiB at most) through [`fetch`]. Fetched bytes are
+/// cached under `~/.cache/pixamp/art/` by [`cache_path`]; a fresh cached copy is
+/// used when the network fails. The cache is pruned to 30 days and 100 MiB.
 pub fn load(url: &str, size: u32) -> anyhow::Result<Art> {
     if let Some(path) = file_url_path(url) {
         return read_file(&path, size).with_context(|| format!("no readable cover at {url}"));
@@ -120,21 +92,50 @@ pub fn load(url: &str, size: u32) -> anyhow::Result<Art> {
         bail!("unsupported cover URL {url}");
     }
 
-    let cache = cache_path(url);
+    let dir = cache_dir();
+    let cache = cache_path_in(&dir, url);
     let bytes = match fetch(url) {
         Ok(bytes) => {
-            if let Some(dir) = cache.parent() {
-                let _ = std::fs::create_dir_all(dir);
+            if let Some(parent) = cache.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&cache, &bytes);
+            write_cache(&cache, &bytes);
+            prune_cache_in(&dir, SystemTime::now(), ART_CACHE_TTL, ART_CACHE_LIMIT);
             bytes
         }
-        Err(err) => match std::fs::read(&cache).ok().filter(|bytes| !bytes.is_empty()) {
-            Some(bytes) => bytes,
-            None => return Err(err).context("cover fetch failed and there is no cached copy"),
-        },
+        Err(err) => {
+            prune_cache_in(&dir, SystemTime::now(), ART_CACHE_TTL, ART_CACHE_LIMIT);
+            match cache_bytes_if_fresh(&cache, SystemTime::now()) {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(err)
+                        .context("cover fetch failed and there is no fresh cached copy");
+                }
+            }
+        }
     };
     decode(&bytes, size).with_context(|| format!("cover at {url} is not a decodable image"))
+}
+
+fn write_cache(cache: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let tmp = cache.with_extension("tmp");
+    let write_result = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.flush()
+        });
+    if write_result.is_ok() {
+        if std::fs::rename(&tmp, cache).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Fetch `url` with a blocking HTTPS client: 10 s timeout, 8 MiB at most.
@@ -152,15 +153,20 @@ pub fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
         .context("cover response could not be read")
 }
 
-/// `$XDG_CACHE_HOME/pixamp/art/<hash>.img` for `url`, created on demand.
-pub fn cache_path(url: &str) -> PathBuf {
+/// Pixamp's Album Art cache directory: `$XDG_CACHE_HOME/pixamp/art`.
+pub fn cache_dir() -> PathBuf {
     let cache_home = match std::env::var_os("XDG_CACHE_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => std::env::home_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join(".cache"),
     };
-    cache_path_in(&cache_home.join("pixamp").join("art"), url)
+    cache_home.join("pixamp").join("art")
+}
+
+/// `$XDG_CACHE_HOME/pixamp/art/<hash>.img` for `url`, created on demand.
+pub fn cache_path(url: &str) -> PathBuf {
+    cache_path_in(&cache_dir(), url)
 }
 
 /// The cache file for `url` inside `cache_dir`: the hex of a `DefaultHasher`
@@ -171,7 +177,75 @@ pub fn cache_path_in(cache_dir: &Path, url: &str) -> PathBuf {
     cache_dir.join(format!("{:016x}.img", hasher.finish()))
 }
 
-/// The built-in cover shown when the Player gives none: a pixel note sprite in
+fn cache_bytes_if_fresh(cache: &Path, now: SystemTime) -> Option<Vec<u8>> {
+    let modified = std::fs::metadata(cache).ok()?.modified().ok()?;
+    if now.duration_since(modified).unwrap_or(Duration::ZERO) > ART_CACHE_TTL {
+        return None;
+    }
+    std::fs::read(cache).ok().filter(|bytes| !bytes.is_empty())
+}
+
+/// Delete cache files older than `ttl`, then the oldest files until the total
+/// remaining regular-file bytes are within `limit`. Returns the number deleted.
+pub fn prune_cache_in(cache_dir: &Path, now: SystemTime, ttl: Duration, limit: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let threshold = now.checked_sub(ttl).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    let mut deleted = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let len = meta.len();
+        if modified < threshold {
+            if std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+            continue;
+        }
+        files.push((path, modified, len));
+    }
+    let mut total: u64 = files.iter().map(|(_, _, len)| *len).sum();
+    if total > limit {
+        files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (path, _, len) in files {
+            if total <= limit {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+                total = total.saturating_sub(len);
+            }
+        }
+    }
+    deleted
+}
+
+/// Clear Pixamp's Album Art cache on logout.
+pub fn clear_cache() -> Result<(), String> {
+    clear_cache_in(&cache_dir())
+}
+
+/// Clear a specific Album Art cache directory.
+pub fn clear_cache_in(cache_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(cache_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "removing Album Art cache {}: {error}",
+            cache_dir.display()
+        )),
+    }
+}
+
+/// The built-in cover shown when Spotify gives none: a pixel note sprite in
 /// the four ink strengths of `mono` (faintest to strongest).
 pub fn placeholder(size: u32, mono: [[u8; 3]; 4]) -> Art {
     let n = size as usize;
@@ -249,95 +323,11 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Median cut: repeatedly split the bucket with the widest per-axis range at its
-/// median along that axis, then average each bucket. The palette entry is the
-/// mean Oklab colour, back through sRGB so it is displayable.
-fn median_cut(samples: &[Oklab], want: usize) -> Vec<(Oklab, [u8; 3])> {
-    if samples.is_empty() {
-        return Vec::new();
-    }
-    let mut buckets: Vec<Vec<Oklab>> = vec![samples.to_vec()];
-    while buckets.len() < want {
-        let mut split = None; // (bucket index, axis, range)
-        for (i, bucket) in buckets.iter().enumerate() {
-            if bucket.len() < 2 {
-                continue;
-            }
-            for axis in 0..3 {
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for c in bucket {
-                    let v = axis_value(*c, axis);
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-                let range = hi - lo;
-                if split.is_none_or(|(_, _, best)| range > best) {
-                    split = Some((i, axis, range));
-                }
-            }
-        }
-        let Some((i, axis, _)) = split else { break };
-        let mut bucket = buckets.swap_remove(i);
-        bucket.sort_by(|a, b| axis_value(*a, axis).total_cmp(&axis_value(*b, axis)));
-        let hi = bucket.split_off(bucket.len() / 2);
-        buckets.push(bucket);
-        buckets.push(hi);
-    }
-    buckets.iter().map(|b| mean_entry(b)).collect()
-}
-
-fn axis_value(c: Oklab, axis: usize) -> f32 {
-    match axis {
-        0 => c.l,
-        1 => c.a,
-        _ => c.b,
-    }
-}
-
-fn mean_entry(bucket: &[Oklab]) -> (Oklab, [u8; 3]) {
-    let n = bucket.len() as f32;
-    let (mut l, mut a, mut b) = (0.0, 0.0, 0.0);
-    for c in bucket {
-        l += c.l;
-        a += c.a;
-        b += c.b;
-    }
-    let mean = Oklab::new(l / n, a / n, b / n);
-    let rgb: Srgb = mean.into_color();
-    let rgb = rgb.into_format::<u8>();
-    (mean, [rgb.red, rgb.green, rgb.blue])
-}
-
-/// Largest distance between any two palette entries, the spread the dither
-/// offset is scaled by.
-fn palette_spread(palette: &[(Oklab, [u8; 3])]) -> f32 {
-    let mut spread = 0.0_f32;
-    for (i, (a, _)) in palette.iter().enumerate() {
-        for (b, _) in &palette[i + 1..] {
-            spread = spread.max(dist_sq(*a, *b));
-        }
-    }
-    spread.sqrt()
-}
-
-fn dist_sq(a: Oklab, b: Oklab) -> f32 {
-    let dl = a.l - b.l;
-    let da = a.a - b.a;
-    let db = a.b - b.b;
-    dl * dl + da * da + db * db
-}
-
-fn nearest(palette: &[(Oklab, [u8; 3])], c: Oklab) -> [u8; 3] {
-    let mut best = palette[0].1;
-    let mut best_d = f32::INFINITY;
-    for (lab, rgb) in palette {
-        let d = dist_sq(*lab, c);
-        if d < best_d {
-            best_d = d;
-            best = *rgb;
-        }
-    }
-    best
+/// Test helper: set a file's modification timestamp without an external crate.
+#[cfg(test)]
+fn set_modified(path: &Path, time: SystemTime) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_times(FileTimes::new().set_modified(time))
 }
 
 #[cfg(test)]
@@ -361,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_gradient_to_sixty_four() {
+    fn decode_gradient_keeps_original_colours_not_a_sixteen_colour_palette() {
         let png = gradient_png();
         let art = decode(&png, 64).unwrap();
         assert_eq!(art.size, 64);
@@ -373,9 +363,31 @@ mod tests {
                 seen.insert([p[0], p[1], p[2]]);
             }
         }
-        assert!(!seen.is_empty());
-        assert!(seen.len() > 1, "a gradient must survive as several colours");
-        assert!(seen.len() <= 16);
+        assert!(seen.len() > 16, "original gradient colours must survive");
+        assert!(seen.len() <= 64 * 64);
+    }
+
+    #[test]
+    fn decode_preserves_rgba_alpha_and_colours_exactly() {
+        let mut img = image::RgbaImage::new(4, 4);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let alpha = match (x + y) % 3 {
+                0 => 0,
+                1 => 128,
+                _ => 255,
+            };
+            *px = image::Rgba([(x * 60) as u8, (y * 70) as u8, 90, alpha]);
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let art = decode(&png, 4).unwrap();
+        let original: Vec<[u8; 4]> = img.pixels().map(|pixel| pixel.0).collect();
+        assert_eq!(art.px, original);
+        assert!(art.px.iter().any(|pixel| pixel[3] == 0));
+        assert!(art.px.iter().any(|pixel| pixel[3] == 128));
+        assert!(art.px.iter().any(|pixel| pixel[3] == 255));
     }
 
     #[test]
@@ -388,6 +400,7 @@ mod tests {
     fn garbage_bytes_fail() {
         assert!(decode(b"surely not an image", 64).is_err());
         assert!(decode(&[], 64).is_err());
+        assert!(decode(b"surely not an image", 0).is_err());
     }
 
     #[test]
@@ -438,5 +451,41 @@ mod tests {
         let empty = dir.path().join("empty.png");
         std::fs::write(&empty, []).unwrap();
         assert!(read_file(&empty, 64).is_none());
+    }
+
+    #[test]
+    fn prune_cache_deletes_stale_and_oldest_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(40 * 24 * 60 * 60);
+        let stale = cache_dir.join("stale.img");
+        std::fs::write(&stale, vec![1u8; 5]).unwrap();
+        set_modified(&stale, base - Duration::from_secs(31 * 24 * 60 * 60)).unwrap();
+        let oldest_fresh = cache_dir.join("old.img");
+        std::fs::write(&oldest_fresh, vec![2u8; 10]).unwrap();
+        set_modified(&oldest_fresh, base - Duration::from_secs(10 * 24 * 60 * 60)).unwrap();
+        let newest = cache_dir.join("new.img");
+        std::fs::write(&newest, vec![3u8; 10]).unwrap();
+        set_modified(&newest, base - Duration::from_secs(24 * 60 * 60)).unwrap();
+        let deleted = prune_cache_in(cache_dir, base, ART_CACHE_TTL, 15);
+        assert_eq!(deleted, 2);
+        assert!(!stale.exists(), "31-day stale file deleted");
+        assert!(
+            !oldest_fresh.exists(),
+            "oldest fresh file deleted over 15-byte cap"
+        );
+        assert!(newest.exists(), "newest file retained within cap");
+        assert_eq!(std::fs::metadata(&newest).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn clear_cache_in_removes_art_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("art");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("a.img"), b"x").unwrap();
+        clear_cache_in(&cache_dir).unwrap();
+        assert!(!cache_dir.exists());
+        clear_cache_in(&cache_dir).unwrap();
     }
 }

@@ -8,8 +8,10 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 use crate::canvas::{Canvas, Mask, Rect, Rgba, opaque};
 use crate::i18n;
-use crate::layout::{Hit, Layout};
-use crate::model::{LEVEL_SECONDS, Model, State, format_time};
+use crate::layout::{Hit, Layout, ScreenLayout};
+use crate::model::{BrowseView, EditorField, LEVEL_SECONDS, Model, Screen, State, format_time};
+use crate::spotify::branding;
+use crate::spotify::web::{MusicKind, WebItem};
 use crate::sprites;
 use crate::text::{Text, Weight};
 
@@ -22,6 +24,11 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
     let bg = |i: usize| opaque(palette.bg[i]);
     let ink = |i: usize| opaque(palette.ink[i]);
     canvas.fill(bg(0));
+    let screen_layout = l.screen_layout(&m.screen, m.confirmation.is_some());
+    if !matches!(m.screen, Screen::Playback | Screen::Idle) {
+        draw_screen(m, l, text, canvas, now, &palette, &screen_layout);
+        return;
+    }
 
     let caps = m.player.as_ref().map(|p| p.caps).unwrap_or_default();
     let live = m.has_track();
@@ -205,7 +212,7 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         let look = Look {
             pressed: m.pressed == Some(Hit::Shuffle),
             hovered: m.hover == Some(Hit::Shuffle),
-            enabled: true,
+            enabled: caps.can_shuffle,
         };
         toggle(
             canvas,
@@ -221,7 +228,7 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         let look = Look {
             pressed: m.pressed == Some(Hit::Repeat),
             hovered: m.hover == Some(Hit::Repeat),
-            enabled: true,
+            enabled: caps.can_repeat,
         };
         toggle(
             canvas,
@@ -259,7 +266,9 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         let style = st(l.small_px, Weight::Regular, ink(1), Align::Right);
         line(text, canvas, &m.zones.join("  ·  "), style, l.zones, now);
     }
-    if let Some(status) = m.status {
+    if matches!(m.screen, Screen::Playback)
+        && let Some(status) = m.status
+    {
         let mut parts = Vec::new();
         if let Some(pct) = status.battery_pct {
             let charging = status.charging.unwrap_or(false);
@@ -277,13 +286,87 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         } else {
             ink(2)
         };
-        line(
+        let status_box = Rect::new(
+            l.status.x,
+            l.status.y,
+            (l.status.w - screen_layout.logout.w - 4).max(0),
+            l.status.h,
+        );
+        if status_box.w > 0 {
+            line(
+                text,
+                canvas,
+                &parts.join("   "),
+                st(l.small_px, Weight::Regular, color, Align::Left),
+                status_box,
+                now,
+            );
+        }
+    }
+
+    // Dedicated Spotify attribution slot, adjacent link-back button, and the
+    // Account Logout/pairing touches on the footer strip.
+    branding::draw_logo(canvas, screen_layout.logo, bg(0));
+    screen_button(
+        text,
+        canvas,
+        screen_layout.link_back,
+        Hit::LinkBack,
+        link_label(m),
+        m,
+        &palette,
+        true,
+    );
+    screen_button(
+        text,
+        canvas,
+        screen_layout.logout,
+        Hit::Logout,
+        "LOGOUT",
+        m,
+        &palette,
+        m.account_signed_in,
+    );
+    if matches!(m.screen, Screen::Idle) {
+        screen_button(
             text,
             canvas,
-            &parts.join("   "),
-            st(l.small_px, Weight::Regular, color, Align::Left),
-            l.status,
-            now,
+            screen_layout.pair,
+            Hit::Pair,
+            "PAIR",
+            m,
+            &palette,
+            m.account_signed_in && m.playback_enabled && m.pair_allowed,
+        );
+        screen_button(
+            text,
+            canvas,
+            screen_layout.dashboard,
+            Hit::Dashboard,
+            if m.expired_build {
+                "DOWNLOADS"
+            } else {
+                "CLIENT ID"
+            },
+            m,
+            &palette,
+            true,
+        );
+    }
+    for (index, label) in ["SEARCH", "LIBRARY", "QUEUE"].into_iter().enumerate() {
+        screen_button(
+            text,
+            canvas,
+            l.playback_tabs[index],
+            Hit::BrowseTab(match index {
+                0 => crate::model::BrowseTab::Search,
+                1 => crate::model::BrowseTab::Library,
+                _ => crate::model::BrowseTab::Queue,
+            }),
+            label,
+            m,
+            &palette,
+            m.account_signed_in,
         );
     }
 }
@@ -322,48 +405,653 @@ fn record(
         band += 1;
     }
     canvas.ring(cx, cy, r, r - 2.0, ink(2));
-    match (&m.art, m.has_track()) {
-        (Some(art), true) => {
-            let scale = ((2.0 * label_r) / art.size as f32).max(1.0);
-            let (sin, cos) = m.record_angle.sin_cos();
-            let x0 = (cx - label_r).floor() as i32;
-            let x1 = (cx + label_r).ceil() as i32;
-            let y0 = (cy - label_r).floor() as i32;
-            let y1 = (cy + label_r).ceil() as i32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                    if dx * dx + dy * dy > label_r * label_r {
-                        continue;
-                    }
-                    let u = (dx * cos + dy * sin) / scale + art.size as f32 / 2.0;
-                    let v = (-dx * sin + dy * cos) / scale + art.size as f32 / 2.0;
-                    if u < 0.0 || v < 0.0 || u >= art.size as f32 || v >= art.size as f32 {
-                        continue;
-                    }
-                    let c = art.px[(v as usize) * art.size as usize + u as usize];
-                    if c[3] != 0 {
-                        canvas.set(x, y, c);
-                    }
-                }
+    // Only the vinyl grooves/body spin; the Album Art label stays square,
+    // uncropped and static.
+    let groove_r = (label_r * 1.7).min(r - 6.0);
+    if groove_r > label_r + 8.0 {
+        let (sin, cos) = m.record_angle.sin_cos();
+        canvas.disc(cx + groove_r * cos, cy + groove_r * sin, 3.0, bg(2));
+    }
+    canvas.disc(cx, cy, 5.0, bg(0));
+    canvas.ring(cx, cy, 5.0, 4.0, ink(1));
+    let label = Rect::new(
+        (cx - label_r).floor() as i32,
+        (cy - label_r).floor() as i32,
+        (2.0 * label_r).ceil() as i32,
+        (2.0 * label_r).ceil() as i32,
+    );
+    let mono = palette.ink;
+    let source = match (&m.art, m.has_track()) {
+        (Some(art), true) => art,
+        _ => {
+            let placeholder = crate::album::placeholder(crate::album::ART_SIZE, mono);
+            draw_art_square(canvas, label, &placeholder);
+            return;
+        }
+    };
+    draw_art_square(canvas, label, source);
+}
+
+/// Paint Album Art into its square box at nearest Pixel Canvas grid scale,
+/// preserving original RGBA pixels with no crop, rotation, blur, overlay or
+/// rounded corners.
+fn draw_art_square(canvas: &mut Canvas, cover: Rect, art: &crate::album::Art) {
+    if cover.w <= 0 || cover.h <= 0 || art.size == 0 {
+        return;
+    }
+    let size = art.size as i64;
+    for y in 0..cover.h {
+        let sy = y as i64 * size / i64::from(cover.h);
+        for x in 0..cover.w {
+            let sx = x as i64 * size / i64::from(cover.w);
+            let px = art.px[(sy * size + sx) as usize];
+            if px[3] != 0 {
+                canvas.set_clipped(cover.x + x, cover.y + y, px, Some(cover));
             }
         }
-        _ => {
-            let note = sprites::note();
-            let scale = ((2.0 * label_r) / 20.0).max(1.0) as i32;
-            let sz = 16 * scale;
-            canvas.mask(
-                &note.scaled(scale),
-                cx as i32 - sz / 2,
-                cy as i32 - sz / 2,
-                None,
-                ink(2),
+    }
+}
+
+fn header_notice(m: &Model) -> Option<&str> {
+    m.notice
+        .as_ref()
+        .map(|(text, _)| text.as_str())
+        .or(m.unavailable_notice.as_deref())
+        .or_else(|| {
+            matches!(m.screen, Screen::SignIn)
+                .then_some(m.sign_in_notice.as_deref())
+                .flatten()
+        })
+}
+
+fn item_text(item: &WebItem) -> String {
+    let mut text = item.name.clone();
+    if !item.subtitle.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&item.subtitle);
+    }
+    let ratings = item.rating_badges();
+    if !ratings.is_empty() {
+        text.push_str("  [");
+        text.push_str(&ratings.join(" "));
+        text.push(']');
+    }
+    text
+}
+
+fn screen_items(m: &Model) -> Vec<&WebItem> {
+    match &m.screen {
+        Screen::Browse(BrowseView::Search { page, .. }) => page.items.iter().collect(),
+        Screen::Browse(BrowseView::Library { data, .. }) => data.items.iter().collect(),
+        Screen::Browse(BrowseView::Queue { items, .. }) => items.iter().collect(),
+        Screen::Browse(BrowseView::Album { tracks, .. }) => tracks.items.iter().collect(),
+        Screen::Browse(BrowseView::Artist { albums, .. }) => albums.items.iter().collect(),
+        Screen::Browse(BrowseView::Playlist { detail, .. }) => detail.items.items.iter().collect(),
+        Screen::Browse(BrowseView::OwnPlaylistsPicker { data, .. }) => data.items.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Header metadata text currently drawn for the active screen.
+pub(crate) fn screen_header_text(m: &Model) -> String {
+    if let Some(confirmation) = &m.confirmation {
+        return confirmation.prompt.clone();
+    }
+    if let Some(notice) = header_notice(m) {
+        return notice.to_owned();
+    }
+    match &m.screen {
+        Screen::SignIn => "SPOTIFY ACCOUNT".into(),
+        Screen::Pairing => "SPOTIFY DEVICE PAIRING".into(),
+        Screen::Browse(view) => match view {
+            BrowseView::Search {
+                kind, query, tags, ..
+            } => {
+                let mut label = format!("SPOTIFY {} SEARCH", kind.tab_label());
+                if !query.trim().is_empty() {
+                    label.push_str(&format!("  {}", query.trim()));
+                }
+                if tags.new {
+                    label.push_str("  TAG:NEW");
+                }
+                if tags.hipster {
+                    label.push_str("  TAG:HIPSTER");
+                }
+                label
+            }
+            BrowseView::Library { kind, page, .. } => {
+                format!("SPOTIFY LIBRARY {} PAGE {}", kind.tab_label(), page + 1)
+            }
+            BrowseView::Queue { page, .. } => format!("SPOTIFY CONNECT QUEUE PAGE {}", page + 1),
+            BrowseView::Album { album, .. } => album
+                .as_ref()
+                .map(item_text)
+                .unwrap_or_else(|| "SPOTIFY ALBUM".into()),
+            BrowseView::Artist { artist, .. } => artist
+                .as_ref()
+                .map(item_text)
+                .unwrap_or_else(|| "SPOTIFY ARTIST".into()),
+            BrowseView::Playlist { detail, .. } => item_text(&detail.playlist),
+            BrowseView::TrackDetail { track } => item_text(track),
+            BrowseView::OwnPlaylistsPicker { .. } => "CHOOSE OWN PLAYLIST".into(),
+            BrowseView::PlaylistEditor(_) => "PLAYLIST EDITOR".into(),
+        },
+        Screen::Playback | Screen::Idle => String::new(),
+    }
+}
+
+pub(crate) fn screen_item_texts(m: &Model) -> Vec<String> {
+    screen_items(m).into_iter().map(item_text).collect()
+}
+
+pub(crate) fn screen_text_px(l: &Layout) -> u32 {
+    ((12.0 * l.factor).round() as u32).max(8)
+}
+
+fn screen_instruction_text(m: &Model) -> String {
+    match &m.screen {
+        Screen::SignIn => "Sign in to Spotify with Pixamp's Spotify app".into(),
+        Screen::Pairing => {
+            "On Spotify on your LAN, select Pixamp Spotify app and pair Pixamp".into()
+        }
+        Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
+            let field = match editor.active_field {
+                EditorField::Name => "NAME",
+                EditorField::Description => "DESCRIPTION",
+            };
+            format!("{field}: {}", editor.active_text())
+        }
+        _ => String::new(),
+    }
+}
+
+fn link_label(m: &Model) -> &'static str {
+    if m.spotify_installed {
+        "OPEN SPOTIFY"
+    } else {
+        "GET SPOTIFY FREE"
+    }
+}
+
+fn label_shaped(text: &mut Text, label: &str, px: u32) -> std::sync::Arc<crate::text::Line> {
+    text.line(label, px, Weight::SemiBold)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_button(
+    text: &mut Text,
+    canvas: &mut Canvas,
+    r: Rect,
+    hit: Hit,
+    label: &str,
+    m: &Model,
+    palette: &crate::palette::Palette,
+    enabled: bool,
+) {
+    if r.w <= 0 || r.h <= 0 || label.is_empty() {
+        return;
+    }
+    let pressed = m.pressed == Some(hit);
+    let hovered = m.hover == Some(hit);
+    let face = if pressed || hovered {
+        palette.bg[2]
+    } else {
+        palette.bg[1]
+    };
+    bevel(
+        canvas,
+        r,
+        opaque(face),
+        opaque(palette.bg[3]),
+        opaque(palette.ink[0]),
+    );
+    let px = (r.h / 2).clamp(8, 12) as u32;
+    let shaped = label_shaped(text, label, px);
+    let x = r.x + (r.w - shaped.width) / 2;
+    let color = opaque(if enabled {
+        palette.ink[3]
+    } else {
+        palette.ink[1]
+    });
+    text.draw(canvas, &shaped, x, Layout::baseline(r, px), color, Some(r));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_toggle(
+    text: &mut Text,
+    canvas: &mut Canvas,
+    r: Rect,
+    hit: Hit,
+    label: &str,
+    m: &Model,
+    palette: &crate::palette::Palette,
+    on: bool,
+) {
+    let pressed = m.pressed == Some(hit);
+    let hovered = m.hover == Some(hit);
+    let (face, color) = if on {
+        (palette.accent, palette.accent_ink)
+    } else if pressed || hovered {
+        (palette.bg[2], palette.ink[2])
+    } else {
+        (palette.bg[1], palette.ink[1])
+    };
+    bevel(
+        canvas,
+        r,
+        opaque(face),
+        opaque(palette.bg[3]),
+        opaque(palette.ink[0]),
+    );
+    let px = (r.h / 2).clamp(8, 12) as u32;
+    let shaped = label_shaped(text, label, px);
+    let x = r.x + (r.w - shaped.width) / 2;
+    text.draw(
+        canvas,
+        &shaped,
+        x,
+        Layout::baseline(r, px),
+        opaque(color),
+        Some(r),
+    );
+}
+
+fn hit_label(hit: Hit) -> &'static str {
+    match hit {
+        Hit::Prev => "PREV",
+        Hit::Play => "PLAY",
+        Hit::Next => "NEXT",
+        Hit::Shuffle => "SHUFFLE",
+        Hit::Repeat => "REPEAT",
+        Hit::Hp => "",
+        Hit::SignIn => "SIGN IN",
+        Hit::Logout => "LOGOUT",
+        Hit::Pair => "PAIR",
+        Hit::CancelPair => "CANCEL PAIR",
+        Hit::Dashboard => "CLIENT ID",
+        Hit::LinkBack => "",
+        Hit::PlaybackTab => "PLAYBACK",
+        Hit::BrowseTab(crate::model::BrowseTab::Search) => "SEARCH",
+        Hit::BrowseTab(crate::model::BrowseTab::Library) => "LIBRARY",
+        Hit::BrowseTab(crate::model::BrowseTab::Queue) => "QUEUE",
+        Hit::MusicTab(MusicKind::Track) => "TRACKS",
+        Hit::MusicTab(MusicKind::Album) => "ALBUMS",
+        Hit::MusicTab(MusicKind::Artist) => "ARTISTS",
+        Hit::MusicTab(MusicKind::Playlist) => "PLAYLISTS",
+        Hit::TagNew => "TAG:NEW",
+        Hit::TagHipster => "TAG:HIPSTER",
+        Hit::BrowseItem(_) => "",
+        Hit::PagePrev => "PREV",
+        Hit::PageNext => "NEXT",
+        Hit::PageSize(5) => "5",
+        Hit::PageSize(10) => "10",
+        Hit::PageSize(_) => "PAGE",
+        Hit::Back => "BACK",
+        Hit::Key(_) => "",
+        Hit::Backspace => "DEL",
+        Hit::Submit => "GO",
+        Hit::EditorName => "NAME",
+        Hit::EditorDescription => "DESCRIPTION",
+        Hit::TogglePublic => "PUBLIC",
+        Hit::ToggleCollaborative => "COLLAB",
+        Hit::TrackPlay => "PLAY",
+        Hit::TrackQueue => "QUEUE",
+        Hit::TrackSaveToggle => "SAVE",
+        Hit::TrackRemoveToggle => "REMOVE",
+        Hit::TrackAddPlaylist => "ADD TO PLAYLIST",
+        Hit::AlbumPlay => "PLAY",
+        Hit::AlbumSaveToggle => "SAVE",
+        Hit::AlbumRemoveToggle => "REMOVE",
+        Hit::ArtistFollowToggle => "FOLLOW",
+        Hit::ArtistUnfollowToggle => "UNFOLLOW",
+        Hit::PlaylistPlay => "PLAY",
+        Hit::PlaylistSaveToggle => "SAVE",
+        Hit::PlaylistRemoveToggle => "REMOVE",
+        Hit::PlaylistEdit => "EDIT",
+        Hit::PlaylistDelete => "DELETE",
+        Hit::PlaylistClear => "CLEAR",
+        Hit::PlaylistItemRemove(_) => "REMOVE",
+        Hit::PlaylistItemMoveUp(_) => "UP",
+        Hit::PlaylistItemMoveDown(_) => "DOWN",
+        Hit::CreatePlaylist => "CREATE",
+        Hit::EditOwnPlaylist(_) => "EDIT",
+        Hit::Confirm => "CONFIRM",
+        Hit::ConfirmCancel => "CANCEL",
+    }
+}
+
+fn action_enabled(m: &Model, hit: Hit) -> bool {
+    let caps = m.player.as_ref().map(|p| p.caps).unwrap_or_default();
+    match hit {
+        Hit::TrackPlay | Hit::AlbumPlay | Hit::PlaylistPlay => caps.can_play,
+        Hit::TrackQueue => caps.can_add_to_queue,
+        Hit::TrackSaveToggle
+        | Hit::TrackRemoveToggle
+        | Hit::AlbumSaveToggle
+        | Hit::AlbumRemoveToggle
+        | Hit::ArtistFollowToggle
+        | Hit::ArtistUnfollowToggle
+        | Hit::PlaylistSaveToggle
+        | Hit::PlaylistRemoveToggle
+        | Hit::PlaylistEdit
+        | Hit::PlaylistDelete
+        | Hit::PlaylistClear
+        | Hit::PlaylistItemRemove(_)
+        | Hit::PlaylistItemMoveUp(_)
+        | Hit::PlaylistItemMoveDown(_)
+        | Hit::TrackAddPlaylist
+        | Hit::CreatePlaylist
+        | Hit::EditOwnPlaylist(_)
+        | Hit::Confirm => m.account_signed_in,
+        Hit::EditorName
+        | Hit::EditorDescription
+        | Hit::TogglePublic
+        | Hit::ToggleCollaborative
+        | Hit::Back
+        | Hit::PagePrev
+        | Hit::PageNext
+        | Hit::PageSize(_)
+        | Hit::BrowseTab(_)
+        | Hit::MusicTab(_)
+        | Hit::TagNew
+        | Hit::TagHipster
+        | Hit::ConfirmCancel
+        | Hit::CancelPair => true,
+        Hit::PlaybackTab => m.account_signed_in && m.playback_enabled,
+        Hit::SignIn => !m.account_signed_in,
+        Hit::Dashboard => true,
+        Hit::Pair => m.account_signed_in && m.playback_enabled && m.pair_allowed,
+        Hit::Logout => m.account_signed_in,
+        Hit::LinkBack => true,
+        Hit::Prev
+        | Hit::Play
+        | Hit::Next
+        | Hit::Shuffle
+        | Hit::Repeat
+        | Hit::Hp
+        | Hit::Key(_)
+        | Hit::Backspace
+        | Hit::Submit
+        | Hit::BrowseItem(_) => true,
+    }
+}
+
+fn draw_screen(
+    m: &Model,
+    l: &Layout,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    now: Instant,
+    palette: &crate::palette::Palette,
+    sl: &ScreenLayout,
+) {
+    let bg = opaque(palette.bg[0]);
+    let ink = |i: usize| opaque(palette.ink[i]);
+    let px = screen_text_px(l);
+    if sl.metadata.w > 0 {
+        let header = screen_header_text(m);
+        let color = if header_notice(m).is_some() {
+            opaque(palette.status[0].bright)
+        } else {
+            ink(3)
+        };
+        line(
+            text,
+            canvas,
+            &header,
+            st(px, Weight::SemiBold, color, Align::Left),
+            sl.metadata,
+            now,
+        );
+    }
+    branding::draw_logo(canvas, sl.logo, bg);
+    screen_button(
+        text,
+        canvas,
+        sl.link_back,
+        Hit::LinkBack,
+        link_label(m),
+        m,
+        palette,
+        true,
+    );
+
+    if sl.tabs[0].w > 0 {
+        for (index, label) in ["SEARCH", "LIBRARY", "QUEUE"].into_iter().enumerate() {
+            screen_button(
+                text,
+                canvas,
+                sl.tabs[index],
+                Hit::BrowseTab(match index {
+                    0 => crate::model::BrowseTab::Search,
+                    1 => crate::model::BrowseTab::Library,
+                    _ => crate::model::BrowseTab::Queue,
+                }),
+                label,
+                m,
+                palette,
+                m.account_signed_in,
             );
         }
     }
-    canvas.ring(cx, cy, label_r + 1.0, label_r, ink(1));
-    canvas.disc(cx, cy, 5.0, bg(0));
-    canvas.ring(cx, cy, 5.0, 4.0, ink(1));
+    if sl.kinds[0].w > 0 {
+        let kinds = [
+            (MusicKind::Track, "TRACKS"),
+            (MusicKind::Album, "ALBUMS"),
+            (MusicKind::Artist, "ARTISTS"),
+            (MusicKind::Playlist, "PLAYLISTS"),
+        ];
+        for (index, (kind, label)) in kinds.into_iter().enumerate() {
+            screen_button(
+                text,
+                canvas,
+                sl.kinds[index],
+                Hit::MusicTab(kind),
+                label,
+                m,
+                palette,
+                true,
+            );
+        }
+    }
+    if sl.tags[0].w > 0 {
+        screen_button(
+            text,
+            canvas,
+            sl.tags[0],
+            Hit::TagNew,
+            "TAG:NEW",
+            m,
+            palette,
+            true,
+        );
+        screen_button(
+            text,
+            canvas,
+            sl.tags[1],
+            Hit::TagHipster,
+            "TAG:HIPSTER",
+            m,
+            palette,
+            true,
+        );
+    }
+    if sl.instruction.w > 0 {
+        let instruction = screen_instruction_text(m);
+        line(
+            text,
+            canvas,
+            &instruction,
+            st(px, Weight::Regular, ink(2), Align::Left),
+            sl.instruction,
+            now,
+        );
+    }
+    if sl.cover.w > 0 {
+        match &m.browse_art {
+            Some(art) => draw_art_square(canvas, sl.cover, art),
+            None => {
+                let placeholder = crate::album::placeholder(crate::album::ART_SIZE, palette.ink);
+                draw_art_square(canvas, sl.cover, &placeholder);
+            }
+        }
+    }
+    let row_text = screen_item_texts(m);
+    for (index, rect) in sl.items.iter().copied().enumerate() {
+        let hit = Hit::BrowseItem(index);
+        let pressed = m.pressed == Some(hit);
+        let hovered = m.hover == Some(hit);
+        let face = if pressed || hovered {
+            palette.bg[2]
+        } else {
+            palette.bg[1]
+        };
+        bevel(
+            canvas,
+            rect,
+            opaque(face),
+            opaque(palette.bg[3]),
+            opaque(palette.ink[0]),
+        );
+        if let Some(label) = row_text.get(index) {
+            let item_px = px.min((rect.h.saturating_sub(2)).max(8) as u32);
+            line(
+                text,
+                canvas,
+                label,
+                st(item_px, Weight::Regular, ink(3), Align::Left),
+                Rect::new(rect.x + 2, rect.y, (rect.w - 4).max(1), rect.h),
+                now,
+            );
+        }
+    }
+    for &(rect, hit) in &sl.keys {
+        let mut buf = [0u8; 8];
+        let label = match hit {
+            Hit::Key(ch) => {
+                if ch == ' ' {
+                    "SPACE"
+                } else {
+                    ch.encode_utf8(&mut buf)
+                }
+            }
+            Hit::Backspace => "DEL",
+            Hit::Submit => "GO",
+            other => hit_label(other),
+        };
+        screen_button(text, canvas, rect, hit, label, m, palette, true);
+    }
+    for &(rect, hit) in &sl.actions {
+        match hit {
+            Hit::TogglePublic => {
+                let on = matches!(
+                    &m.screen,
+                    Screen::Browse(BrowseView::PlaylistEditor(editor)) if editor.public
+                );
+                screen_toggle(text, canvas, rect, hit, "PUBLIC", m, palette, on);
+            }
+            Hit::ToggleCollaborative => {
+                let on = matches!(
+                    &m.screen,
+                    Screen::Browse(BrowseView::PlaylistEditor(editor))
+                        if editor.collaborative && !editor.public
+                );
+                screen_toggle(text, canvas, rect, hit, "COLLAB", m, palette, on);
+            }
+            other => {
+                screen_button(
+                    text,
+                    canvas,
+                    rect,
+                    hit,
+                    hit_label(hit),
+                    m,
+                    palette,
+                    action_enabled(m, hit),
+                );
+                let _ = other;
+            }
+        }
+    }
+    for (rect, hit) in [
+        (sl.page_prev, Hit::PagePrev),
+        (sl.page_next, Hit::PageNext),
+        (sl.page_size_5, Hit::PageSize(5)),
+        (sl.page_size_10, Hit::PageSize(10)),
+        (sl.back, Hit::Back),
+        (sl.playback_tab, Hit::PlaybackTab),
+    ] {
+        screen_button(
+            text,
+            canvas,
+            rect,
+            hit,
+            hit_label(hit),
+            m,
+            palette,
+            action_enabled(m, hit),
+        );
+    }
+    screen_button(
+        text,
+        canvas,
+        sl.sign_in,
+        Hit::SignIn,
+        "SIGN IN",
+        m,
+        palette,
+        !m.account_signed_in,
+    );
+    screen_button(
+        text,
+        canvas,
+        sl.dashboard,
+        Hit::Dashboard,
+        "CLIENT ID",
+        m,
+        palette,
+        true,
+    );
+    screen_button(
+        text,
+        canvas,
+        sl.cancel_pair,
+        Hit::CancelPair,
+        "CANCEL PAIR",
+        m,
+        palette,
+        true,
+    );
+    screen_button(
+        text,
+        canvas,
+        sl.confirm,
+        Hit::Confirm,
+        "CONFIRM",
+        m,
+        palette,
+        m.account_signed_in,
+    );
+    screen_button(
+        text,
+        canvas,
+        sl.confirm_cancel,
+        Hit::ConfirmCancel,
+        "CANCEL",
+        m,
+        palette,
+        true,
+    );
+    screen_button(
+        text,
+        canvas,
+        sl.logout,
+        Hit::Logout,
+        "LOGOUT",
+        m,
+        palette,
+        m.account_signed_in,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,9 +1198,17 @@ fn toggle(
     on: bool,
 ) {
     let Look {
-        pressed, hovered, ..
+        pressed,
+        hovered,
+        enabled,
     } = look;
-    let (face, icon_color) = if on {
+    let (face, icon_color) = if !enabled {
+        if pressed || hovered {
+            (palette.bg[2], palette.ink[1])
+        } else {
+            (palette.bg[1], palette.ink[1])
+        }
+    } else if on {
         (palette.accent, palette.accent_ink)
     } else if hovered {
         (palette.bg[2], palette.ink[2])
