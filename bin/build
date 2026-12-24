@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Build Pixamp in release mode.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --release
+echo "built: target/release/pixamp"

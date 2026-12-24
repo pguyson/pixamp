@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Install Pixamp for this user: binary, launcher entry and icon.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+prefix="${1:-$HOME/.local}"
+mkdir -p "$prefix/bin" "$prefix/share/applications" "$prefix/share/icons/hicolor/scalable/apps"
+cargo build --release
+install -m 0755 target/release/pixamp "$prefix/bin/pixamp"
+install -m 0644 packaging/pixamp.desktop "$prefix/share/applications/pixamp.desktop"
+install -m 0644 packaging/pixamp.svg "$prefix/share/icons/hicolor/scalable/apps/pixamp.svg"
+echo "installed: $prefix/bin/pixamp"
+echo
+echo "To start it with the session:"
+echo "  systemctl --user enable --now pixamp.service   (copy packaging/pixamp.service to ~/.config/systemd/user/ first)"

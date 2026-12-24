@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pixamp
+GenericName=Music controller and visualizer
+Comment=Retro pixel controller and visualizer for the desktop's music player
+Exec=pixamp
+Icon=pixamp
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=music;spotify;mpris;visualizer;
+StartupWMClass=pixamp

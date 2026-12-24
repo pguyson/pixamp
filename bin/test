@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run every test, then the lints.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
