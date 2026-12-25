@@ -37,6 +37,9 @@ _Avoid_: user, profile, login
 The Spotify Connect device Pixamp registers for its **Account**, named Pixamp, so Spotify apps can target Pixamp for playback.
 _Avoid_: speaker, endpoint, Connect speaker
 
+**Pairing**:
+Approving Pixamp's **Spotify Device** in a Spotify app so it can play for the **Account**.
+
 **Playback Owner**:
 The one Pixamp instance on a host that drives the **Spotify Device** and **Player**; other Pixamp instances stay idle.
 _Avoid_: leader, primary, master
@@ -57,8 +60,19 @@ _Avoid_: playlist (when meaning the queue), local queue
 A Spotify query and its results, used to choose music for the **Queue** or save to the **Library**.
 _Avoid_: query, lookup
 
+**Setup**:
+The five steps a person completes so Pixamp can play for an **Account**: Spotify App, Client ID, Sign In, Soloist API Key and **Pairing**.
+_Avoid_: wizard, onboarding, first-run setup, login
+
+**Setup Step**:
+One of the five parts of **Setup**, each shown on its own screen.
+
+**Setup Screen**:
+The **Canvas** screen for one **Setup Step**. It shows no **Transport**.
+_Avoid_: wizard page
+
 **Sign In Screen**:
-The **Canvas** shown while no **Account** is signed in: it offers sign-in and no **Transport**.
+The **Setup Screen** for the Sign In step, which signs Pixamp into an **Account** through the browser.
 _Avoid_: login screen, auth screen
 
 **Browse Screen**:
