@@ -2,15 +2,16 @@
 //! setup, runtime-file discovery, and the blocking loopback WebSocket client.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Cursor, IsTerminal, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use flate2::read::GzDecoder;
 use tungstenite::Message;
 use tungstenite::client::{IntoClientRequest, client_with_config};
 use tungstenite::protocol::WebSocketConfig;
@@ -21,6 +22,19 @@ use super::web::ApiError;
 pub const DEVICE_NAME: &str = "Pixamp";
 pub const DOWNLOADS_URL: &str =
     "https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates";
+pub const SOLOIST_ARCHIVE_LINUX_ARM64_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz";
+pub const SOLOIST_ARCHIVE_LINUX_ARM32_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz";
+pub const SOLOIST_ARCHIVE_LINUX_X86_64_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz";
+pub const SOLOIST_ARCHIVE_MACOS_ARM64_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz";
+pub const SOLOIST_ARCHIVE_WINDOWS_X86_64_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
+pub const SOLOIST_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+pub const SOLOIST_ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
+pub const SOLOIST_UNPACKED_LIMIT: u64 = 256 * 1024 * 1024;
 pub const DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard/soloist";
 pub const WS_FILE: &str = "ws.addr";
 pub const WS_PORT_FILE: &str = "ws.port";
@@ -44,6 +58,34 @@ impl SoloistPaths {
             cache_dir: config.soloist_cache_dir(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSoloist {
+    pub path: PathBuf,
+    pub downloaded: bool,
+}
+
+/// Official archive URL for a documented Soloist operating system/architecture.
+pub fn soloist_archive_url_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "aarch64") => Some(SOLOIST_ARCHIVE_LINUX_ARM64_URL),
+        ("linux", "arm") => Some(SOLOIST_ARCHIVE_LINUX_ARM32_URL),
+        ("linux", "x86_64") => Some(SOLOIST_ARCHIVE_LINUX_X86_64_URL),
+        ("macos", "aarch64") => Some(SOLOIST_ARCHIVE_MACOS_ARM64_URL),
+        ("windows", "x86_64") => Some(SOLOIST_ARCHIVE_WINDOWS_X86_64_URL),
+        _ => None,
+    }
+}
+
+pub fn soloist_archive_url() -> Result<&'static str, String> {
+    soloist_archive_url_for(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        format!(
+            "Spotify Soloist has no official archive for {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })
 }
 
 /// Outcome of acquiring the per-host Playback Owner lock.
@@ -174,6 +216,346 @@ pub fn resolve_soloist(config: &crate::config::Spotify) -> Result<PathBuf, Strin
         config.soloist_bin.as_deref(),
         std::env::var_os("PATH").as_deref(),
     )
+}
+
+/// Resolve configured or PATH Soloist first, then Pixamp's downloaded binary.
+/// Downloads the official Spotify archive only when enabled and no executable resolves.
+pub fn resolve_soloist_for_config(
+    config: &crate::config::Config,
+) -> Result<ResolvedSoloist, String> {
+    let configured = config
+        .spotify
+        .soloist_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if configured.is_some() {
+        return resolve_soloist_in(configured, std::env::var_os("PATH").as_deref()).map(|path| {
+            ResolvedSoloist {
+                path,
+                downloaded: false,
+            }
+        });
+    }
+    if let Ok(path) = resolve_soloist_in(None, std::env::var_os("PATH").as_deref()) {
+        return Ok(ResolvedSoloist {
+            path,
+            downloaded: false,
+        });
+    }
+    let target = config.soloist_downloaded_path();
+    if is_executable(&target) {
+        return Ok(ResolvedSoloist {
+            path: target,
+            downloaded: true,
+        });
+    }
+    if config.spotify.auto_download {
+        match download_soloist(&target) {
+            Ok(path) => Ok(ResolvedSoloist {
+                path,
+                downloaded: true,
+            }),
+            Err(error) => Err(format!(
+                "Spotify Soloist download failed: {error}; download Soloist from {DOWNLOADS_URL}"
+            )),
+        }
+    } else {
+        Err(format!(
+            "Spotify Soloist binary not found; install Soloist, set [spotify] soloist_bin, or download from {DOWNLOADS_URL}"
+        ))
+    }
+}
+
+/// Download an official Soloist archive URL and install its regular `soloist`
+/// executable atomically at `target`, owner-only mode 0700.
+pub fn download_soloist_from_url(url: &str, target: &Path) -> Result<PathBuf, String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("unsupported Soloist archive URL {url}"));
+    }
+    if std::env::consts::OS == "windows" {
+        return Err("Spotify Soloist Windows zip archives are not supported by Pixamp".to_owned());
+    }
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "Soloist target {} has no parent directory",
+            target.display()
+        )
+    })?;
+    ensure_private_dir(parent)?;
+    let archive = fetch_soloist_archive(url)?;
+    let bytes = extract_soloist_from_tar_gz(&archive)?;
+    install_downloaded_binary(target, &bytes)?;
+    Ok(target.to_path_buf())
+}
+
+pub fn download_soloist(target: &Path) -> Result<PathBuf, String> {
+    download_soloist_from_url(soloist_archive_url()?, target)
+}
+
+fn fetch_soloist_archive(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(SOLOIST_DOWNLOAD_TIMEOUT))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|error| format!("requesting {url}: {error}"))?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(SOLOIST_ARCHIVE_LIMIT)
+        .read_to_vec()
+        .map_err(|error| format!("reading {url}: {error}"))?;
+    if bytes.is_empty() {
+        return Err(format!("archive from {url} is empty"));
+    }
+    Ok(bytes)
+}
+
+fn read_tar_block<R: Read>(reader: &mut R) -> Result<Option<[u8; 512]>, String> {
+    let mut header = [0u8; 512];
+    let mut read = 0usize;
+    while read < header.len() {
+        match reader.read(&mut header[read..]) {
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => return Err("truncated tar header".to_owned()),
+            Ok(count) => read += count,
+            Err(error) => return Err(format!("reading tar header: {error}")),
+        }
+    }
+    Ok(Some(header))
+}
+
+fn parse_tar_octal(bytes: &[u8]) -> Result<u64, String> {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'0') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | 0) {
+        end -= 1;
+    }
+    if start == end {
+        return Ok(0);
+    }
+    if bytes[start..end]
+        .iter()
+        .any(|byte| !(b'0'..=b'7').contains(byte))
+    {
+        return Err("tar size is not octal".to_owned());
+    }
+    let mut value = 0u64;
+    for byte in &bytes[start..end] {
+        value = value
+            .checked_mul(8)
+            .and_then(|value| value.checked_add(u64::from(*byte - b'0')))
+            .ok_or_else(|| "tar size overflow".to_owned())?;
+    }
+    Ok(value)
+}
+
+fn tar_field_path(field: &[u8]) -> String {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn tar_header_path(header: &[u8]) -> String {
+    let name = tar_field_path(&header[..100]);
+    let prefix = tar_field_path(&header[345..500]);
+    if prefix.is_empty() {
+        name
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn tar_padding(size: u64) -> u64 {
+    (512 - size % 512) % 512
+}
+
+fn skip_tar_bytes<R: Read>(
+    reader: &mut R,
+    mut size: u64,
+    consumed: &mut u64,
+) -> Result<(), String> {
+    let mut buffer = [0u8; 8192];
+    while size > 0 {
+        let remaining = SOLOIST_UNPACKED_LIMIT.saturating_sub(*consumed);
+        if remaining == 0 {
+            return Err("Soloist archive exceeds unpacked size limit".to_owned());
+        }
+        let take = usize::try_from(size.min(remaining).min(buffer.len() as u64))
+            .map_err(|_| "tar skip size overflow".to_owned())?;
+        let mut read = 0usize;
+        while read < take {
+            let count = reader
+                .read(&mut buffer[read..take])
+                .map_err(|error| format!("reading tar archive: {error}"))?;
+            if count == 0 {
+                return Err("truncated tar archive".to_owned());
+            }
+            read += count;
+            *consumed = consumed
+                .checked_add(count as u64)
+                .ok_or_else(|| "tar byte count overflow".to_owned())?;
+        }
+        size -= take as u64;
+    }
+    Ok(())
+}
+
+fn read_tar_payload<R: Read>(
+    reader: &mut R,
+    size: u64,
+    consumed: &mut u64,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    if size > limit {
+        return Err(format!("tar entry exceeds {limit} bytes"));
+    }
+    let available = SOLOIST_UNPACKED_LIMIT.saturating_sub(*consumed);
+    if size > available {
+        return Err("Soloist archive exceeds unpacked size limit".to_owned());
+    }
+    let length = usize::try_from(size).map_err(|_| "tar payload size overflow".to_owned())?;
+    let mut payload = vec![0u8; length];
+    if let Err(error) = reader.read_exact(&mut payload) {
+        return Err(format!("reading tar payload: {error}"));
+    }
+    *consumed = consumed
+        .checked_add(size)
+        .ok_or_else(|| "tar byte count overflow".to_owned())?;
+    Ok(payload)
+}
+
+fn pax_path(payload: &[u8]) -> Option<String> {
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|byte| *byte == b' ')?;
+        let length_text = std::str::from_utf8(&rest[..space]).ok()?;
+        let length = length_text.parse::<usize>().ok()?;
+        if length == 0 || length > rest.len() {
+            return None;
+        }
+        let record = &rest[..length];
+        let record_text = std::str::from_utf8(record).ok()?.trim_end_matches('\n');
+        if let Some((key, value)) = record_text.split_once(' ')
+            && key == "path"
+            && !value.is_empty()
+        {
+            return Some(value.to_owned());
+        }
+        rest = &rest[length..];
+    }
+    None
+}
+
+fn normalized_soloist_path(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+        return Err("tar entry path is invalid".to_owned());
+    }
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => return Err("tar entry path escapes archive".to_owned()),
+            other => components.push(other),
+        }
+    }
+    if components.is_empty() {
+        return Err("tar entry path is empty".to_owned());
+    }
+    Ok(components.join("/"))
+}
+
+/// Extract only the regular `soloist` executable from a gzip tar archive.
+fn extract_soloist_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = GzDecoder::new(Cursor::new(archive));
+    let mut consumed = 0u64;
+    let mut pending_path: Option<String> = None;
+    while let Some(header) = read_tar_block(&mut reader)? {
+        consumed = consumed
+            .checked_add(512)
+            .ok_or_else(|| "tar byte count overflow".to_owned())?;
+        if consumed > SOLOIST_UNPACKED_LIMIT {
+            return Err("Soloist archive exceeds unpacked size limit".to_owned());
+        }
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let size = parse_tar_octal(&header[124..136])?;
+        let kind = header[156];
+        let padding = tar_padding(size);
+        let path = pending_path
+            .take()
+            .unwrap_or_else(|| tar_header_path(&header));
+        let path = normalized_soloist_path(&path)?;
+
+        match kind {
+            b'x' => {
+                let payload = read_tar_payload(&mut reader, size, &mut consumed, 1024 * 1024)?;
+                pending_path = pax_path(&payload);
+                skip_tar_bytes(&mut reader, padding, &mut consumed)?;
+            }
+            b'g' => {
+                skip_tar_bytes(&mut reader, size, &mut consumed)?;
+                skip_tar_bytes(&mut reader, padding, &mut consumed)?;
+            }
+            b'L' => {
+                let payload = read_tar_payload(&mut reader, size, &mut consumed, 1024 * 1024)?;
+                pending_path = Some(
+                    String::from_utf8_lossy(&payload)
+                        .trim_end_matches('\0')
+                        .to_owned(),
+                );
+                skip_tar_bytes(&mut reader, padding, &mut consumed)?;
+            }
+            b'0' | b'\0' | b'7' if path.rsplit('/').next() == Some("soloist") => {
+                let payload =
+                    read_tar_payload(&mut reader, size, &mut consumed, SOLOIST_ARCHIVE_LIMIT)?;
+                skip_tar_bytes(&mut reader, padding, &mut consumed)?;
+                return Ok(payload);
+            }
+            _ => {
+                skip_tar_bytes(&mut reader, size, &mut consumed)?;
+                skip_tar_bytes(&mut reader, padding, &mut consumed)?;
+            }
+        }
+    }
+    Err("archive does not contain a regular soloist executable".to_owned())
+}
+
+fn install_downloaded_binary(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "Soloist target {} has no parent directory",
+            target.display()
+        )
+    })?;
+    ensure_private_dir(parent)?;
+    let temp = parent.join(format!("soloist.tmp.{}", std::process::id()));
+    let write_result = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o700)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.flush()?;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o700))?;
+            fs::rename(&temp, target)
+        });
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("installing {}: {error}", target.display()));
+    }
+    Ok(())
 }
 
 fn path_lookup(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -844,6 +1226,128 @@ mod tests {
             assert!(notice.contains(&code.to_string()));
             assert!(pair_exit_notice(&status).contains(&code.to_string()));
         }
+    }
+
+    #[test]
+    fn official_archive_urls_match_documented_platforms() {
+        assert_eq!(
+            soloist_archive_url_for("linux", "aarch64"),
+            Some("https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz")
+        );
+        assert_eq!(
+            soloist_archive_url_for("linux", "arm"),
+            Some("https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz")
+        );
+        assert_eq!(
+            soloist_archive_url_for("linux", "x86_64"),
+            Some("https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz")
+        );
+        assert_eq!(
+            soloist_archive_url_for("macos", "aarch64"),
+            Some("https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz")
+        );
+        assert_eq!(
+            soloist_archive_url_for("windows", "x86_64"),
+            Some("https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip")
+        );
+        assert_eq!(soloist_archive_url_for("linux", "unknown"), None);
+    }
+
+    fn tar_header(name: &str, kind: u8, payload: &[u8]) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000700\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", payload.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = kind;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header
+    }
+
+    fn tar_gzip(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for &(name, kind, payload) in entries {
+            raw.extend_from_slice(&tar_header(name, kind, payload));
+            raw.extend_from_slice(payload);
+            let padding = tar_padding(payload.len() as u64);
+            raw.extend(std::iter::repeat_n(0u8, padding as usize));
+        }
+        raw.extend_from_slice(&[0u8; 1024]);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn archive_extracts_only_regular_soloist_and_rejects_unsafe_entries() {
+        let archive = tar_gzip(&[
+            ("CHANGELOG.md", b'0', b"changes"),
+            ("soloist", b'0', b"#!/bin/sh\nexit 0\n"),
+            ("licenses.txt", b'0', b"licenses"),
+        ]);
+        assert_eq!(
+            extract_soloist_from_tar_gz(&archive).unwrap(),
+            b"#!/bin/sh\nexit 0\n"
+        );
+
+        let missing = tar_gzip(&[("CHANGELOG.md", b'0', b"changes")]);
+        assert!(extract_soloist_from_tar_gz(&missing).is_err());
+
+        let symlink = tar_gzip(&[("soloist", b'2', b"elsewhere")]);
+        assert!(extract_soloist_from_tar_gz(&symlink).is_err());
+
+        let traversal = tar_gzip(&[("../soloist", b'0', b"payload")]);
+        assert!(extract_soloist_from_tar_gz(&traversal).is_err());
+
+        let gnu_long_name = tar_gzip(&[
+            ("soloist", b'L', b"tools/soloist\0"),
+            ("soloist-long", b'0', b"binary"),
+        ]);
+        assert_eq!(
+            extract_soloist_from_tar_gz(&gnu_long_name).unwrap(),
+            b"binary"
+        );
+    }
+
+    #[test]
+    fn downloader_fetches_archive_over_http_and_installs_owner_only() {
+        let archive = tar_gzip(&[("soloist", b'0', b"downloaded-binary")]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/soloist.tar.gz", listener.local_addr().unwrap());
+        let response_archive = archive.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_archive.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&response_archive).unwrap();
+        });
+        let dir = tempdir("download");
+        let target = dir.join("soloist-bin/soloist");
+        let installed = download_soloist_from_url(&url, &target).unwrap();
+        server.join().unwrap();
+        assert_eq!(installed, target);
+        assert_eq!(fs::read(&target).unwrap(), b"downloaded-binary");
+        assert_eq!(
+            fs::metadata(target.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

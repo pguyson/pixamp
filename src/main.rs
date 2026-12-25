@@ -122,7 +122,7 @@ fn usage_error(message: &str) -> i32 {
 
 fn auth_soloist_key_command(config_path: PathBuf) -> Result<(), String> {
     let config = Config::load(&config_path)?;
-    let binary = soloist::resolve_soloist(&config.spotify)?;
+    let binary = soloist::resolve_soloist_for_config(&config)?.path;
     let paths = soloist::SoloistPaths::from_config(&config);
     let key = soloist::read_hidden_key()?;
     soloist::setup_api_key(&binary, &paths, &key)

@@ -36,6 +36,7 @@ unicode-bidi = "0.3"
 unicode-script = "0.5"
 ureq = { version = "3", features = ["json"] }
 serde_json = "1.0"
+flate2 = "1.1"
 sha2 = "0.10"
 base64 = "0.23"
 tungstenite = "0.30"

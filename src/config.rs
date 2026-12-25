@@ -37,6 +37,8 @@ pub struct Spotify {
     pub client_id: Option<String>,
     /// Spotify Soloist executable; `None` searches `PATH` for `soloist`.
     pub soloist_bin: Option<String>,
+    /// Download the official Spotify Soloist archive when no executable resolves.
+    pub auto_download: bool,
 }
 
 impl Default for Spotify {
@@ -46,6 +48,7 @@ impl Default for Spotify {
             bitrate: Bitrate::High,
             client_id: None,
             soloist_bin: None,
+            auto_download: true,
         }
     }
 }
@@ -126,6 +129,10 @@ impl Config {
 
     pub fn soloist_cache_dir(&self) -> PathBuf {
         soloist_cache_dir()
+    }
+
+    pub fn soloist_downloaded_path(&self) -> PathBuf {
+        soloist_downloaded_path()
     }
 
     /// Read the config. A missing file is the default; anything else wrong is
@@ -232,6 +239,14 @@ pub fn soloist_cache_dir() -> PathBuf {
     cache_home().join("pixamp").join("soloist")
 }
 
+/// Pixamp-owned installed Soloist executable downloaded from Spotify.
+pub fn soloist_downloaded_path() -> PathBuf {
+    state_home()
+        .join("pixamp")
+        .join("soloist-bin")
+        .join("soloist")
+}
+
 /// Account token file, mode 0600 inside the Spotify state directory.
 pub fn account_path() -> PathBuf {
     spotify_state_dir().join("account.json")
@@ -274,6 +289,7 @@ mod tests {
         assert_eq!(cfg.spotify.client_id.as_deref(), Some("cid"));
         assert_eq!(cfg.spotify.soloist_bin.as_deref(), Some("soloist-custom"));
         assert!(!cfg.spotify.playback);
+        assert!(cfg.spotify.auto_download);
         assert_eq!(cfg.spotify.bitrate, Bitrate::Normal);
         assert_eq!(cfg.idle.dim_minutes, 2);
         std::fs::write(&path, "monitor = 5\n").unwrap();

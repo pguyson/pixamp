@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -367,6 +367,8 @@ struct Worker {
     auth_result_tx: Sender<Result<auth::AccountToken, String>>,
     auth_result_rx: Receiver<Result<auth::AccountToken, String>>,
     sign_in_pending: bool,
+    soloist_downloaded: bool,
+    download_refresh_used: bool,
     pair_event_tx: Sender<PairEvent>,
     pair_event_rx: Receiver<PairEvent>,
     pair_state: Option<PairState>,
@@ -444,6 +446,8 @@ impl Worker {
             auth_result_tx,
             auth_result_rx,
             sign_in_pending: false,
+            soloist_downloaded: false,
+            download_refresh_used: false,
             pair_event_tx,
             pair_event_rx,
             pair_state: None,
@@ -634,6 +638,16 @@ impl Worker {
         self.start_supervised_child();
     }
 
+    fn resolve_soloist_download(&mut self) -> Result<PathBuf, String> {
+        let resolved = soloist::resolve_soloist_for_config(&self.config)?;
+        self.soloist_downloaded = resolved.downloaded;
+        Ok(resolved.path)
+    }
+
+    fn refresh_expired_downloaded_soloist(&mut self) -> Result<(), String> {
+        soloist::download_soloist(&self.config.soloist_downloaded_path()).map(|_| ())
+    }
+
     fn start_supervised_child(&mut self) {
         if self.account_signed_in && self.config.spotify.playback && self.child.is_none() {
             if self.acquire_owner().is_err() {
@@ -648,7 +662,7 @@ impl Worker {
                 }
                 return;
             }
-            let binary = match soloist::resolve_soloist(&self.config.spotify) {
+            let binary = match self.resolve_soloist_download() {
                 Ok(binary) => binary,
                 Err(error) => {
                     self.emit_unavailable(error, false, true);
@@ -670,8 +684,32 @@ impl Worker {
                 }
                 Err(ChildWait::Exited(status)) => {
                     let _ = child.wait();
-                    let (notice, expired) = soloist::daemon_exit_notice(&status);
                     self.clear_session_state();
+                    if status.code() == Some(10)
+                        && !self.download_refresh_used
+                        && self.soloist_downloaded
+                        && self.config.spotify.auto_download
+                    {
+                        self.download_refresh_used = true;
+                        match self.refresh_expired_downloaded_soloist() {
+                            Ok(()) => {
+                                self.start_supervised_child();
+                                return;
+                            }
+                            Err(error) => {
+                                self.emit_unavailable(
+                                    format!(
+                                        "Spotify Soloist build expired and refresh failed ({error}); download Soloist from {}",
+                                        soloist::DOWNLOADS_URL
+                                    ),
+                                    true,
+                                    true,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    let (notice, expired) = soloist::daemon_exit_notice(&status);
                     self.emit_unavailable(notice, expired, true);
                 }
                 Err(ChildWait::MissingWs) => {
@@ -691,6 +729,7 @@ impl Worker {
     }
 
     fn launch_ws(&mut self, url: String) {
+        self.download_refresh_used = false;
         let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
         self.ws_commands_tx = Some(commands_tx);
         let handle = soloist::spawn_ws(url, self.ws_inbound_tx.clone(), commands_rx);
@@ -814,6 +853,30 @@ impl Worker {
     fn handle_child_exit(&mut self, status: ExitStatus) {
         self.stop_supervised();
         self.clear_session_state();
+        if status.code() == Some(10)
+            && !self.download_refresh_used
+            && self.soloist_downloaded
+            && self.config.spotify.auto_download
+        {
+            self.download_refresh_used = true;
+            match self.refresh_expired_downloaded_soloist() {
+                Ok(()) => {
+                    self.start_supervised_child();
+                    return;
+                }
+                Err(error) => {
+                    self.emit_unavailable(
+                        format!(
+                            "Spotify Soloist build expired and refresh failed ({error}); download Soloist from {}",
+                            soloist::DOWNLOADS_URL
+                        ),
+                        true,
+                        true,
+                    );
+                    return;
+                }
+            }
+        }
         let (notice, expired) = soloist::daemon_exit_notice(&status);
         self.emit_unavailable(notice, expired, true);
     }
@@ -1913,7 +1976,7 @@ impl Worker {
             }
             return;
         }
-        let binary = match soloist::resolve_soloist(&self.config.spotify) {
+        let binary = match self.resolve_soloist_download() {
             Ok(binary) => binary,
             Err(error) => {
                 self.emit(WorkerEvent::PairingFailed {
@@ -2021,6 +2084,28 @@ impl Worker {
                 }
                 match status.code() {
                     Some(0) => self.restart_after_pair(),
+                    Some(code)
+                        if code == 10
+                            && self.soloist_downloaded
+                            && self.config.spotify.auto_download =>
+                    {
+                        let notice = match self.refresh_expired_downloaded_soloist() {
+                            Ok(()) => format!(
+                                "Spotify Soloist build expired; downloaded a current build, pair Pixamp again. Downloads: {}",
+                                soloist::DOWNLOADS_URL
+                            ),
+                            Err(error) => format!(
+                                "{}; automatic refresh failed ({error}); download Soloist from {}",
+                                soloist::pair_exit_notice(&status),
+                                soloist::DOWNLOADS_URL
+                            ),
+                        };
+                        self.emit(WorkerEvent::PairingFailed {
+                            notice,
+                            expired_build: true,
+                            pair_allowed: !self.owner_conflict,
+                        });
+                    }
                     Some(code) => {
                         let notice = soloist::pair_exit_notice(&status);
                         self.emit(WorkerEvent::PairingFailed {
@@ -2042,7 +2127,7 @@ impl Worker {
     }
 
     fn restart_after_pair(&mut self) {
-        let binary = match soloist::resolve_soloist(&self.config.spotify) {
+        let binary = match self.resolve_soloist_download() {
             Ok(binary) => binary,
             Err(error) => {
                 self.emit(WorkerEvent::PairingFailed {

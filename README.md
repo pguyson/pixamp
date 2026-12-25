@@ -55,9 +55,13 @@ The unit restarts Pixamp if it crashes and stops with your session.
 
 ## Spotify setup
 
-Pixamp playback needs Spotify's official Soloist binary installed separately
-(`[spotify] soloist_bin` or `soloist` on `PATH`) and a Spotify Premium account.
-Create a Personal-tier Spotify Developer app for your own use, add the
+Pixamp playback needs Spotify's official Soloist binary and a Spotify Premium
+account. Pixamp uses `[spotify] soloist_bin` or `soloist` on `PATH` when present;
+otherwise, with `[spotify] auto_download = true` (the default), it downloads the
+official Soloist archive for the host operating system and architecture from
+Spotify's CDN into Pixamp's owner-only state directory. Pixamp never bundles or
+redistributes Soloist archives or binaries. Create a Personal-tier Spotify
+Developer app for your own use, add the
 loopback redirect URI `http://127.0.0.1:<port>/pixamp/callback`, and put its
 Client ID in `[spotify] client_id`. No client secret is needed.
 
@@ -96,7 +100,8 @@ monitor = "XENEON EDGE"          # output description substring for the fullscre
 playback = true                  # false keeps Pixamp on the Idle Screen
 bitrate = "high"                 # high or normal
 client_id = "your-client-id"     # Personal-tier Spotify Developer app Client ID
-# soloist_bin = "soloist"        # optional override; otherwise Soloist from PATH
+# soloist_bin = "soloist"        # optional override; otherwise PATH then downloaded Soloist
+auto_download = true            # download official Soloist if configured/PATH binary is absent
 
 [status]
 battery = true

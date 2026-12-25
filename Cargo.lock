@@ -1835,6 +1835,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "crossbeam-channel",
+ "flate2",
  "fontdb",
  "freetype-rs",
  "futures-util",
