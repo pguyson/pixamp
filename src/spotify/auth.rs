@@ -15,6 +15,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +38,12 @@ pub const SCOPES: [&str; 7] = [
 const AUTHORIZE_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
 const CALLBACK_PATH: &str = "/pixamp/callback";
+/// The loopback redirect URI the Spotify App step asks the person to register
+/// in their Spotify app. Spotify accepts any port on a loopback address in a
+/// PKCE request, so the callback keeps binding an ephemeral port.
+pub const REGISTERED_REDIRECT_URI: &str = "http://127.0.0.1:8000/pixamp/callback";
+/// How a sign-in attempt ends when the person leaves the Sign In Screen.
+pub const SIGN_IN_CANCELLED: &str = "Spotify sign-in cancelled";
 const ACCESS_TTL_SECONDS: i64 = 60 * 60;
 /// 180 days from the original authorization timestamp.
 pub const REFRESH_TTL_SECONDS: i64 = 180 * 24 * 60 * 60;
@@ -235,9 +242,7 @@ pub fn account_status(path: &Path, client_id: Option<&str>, now: i64) -> Account
     };
     let Some(client_id) = client_id.filter(|id| !id.is_empty()) else {
         invalidate(path);
-        return AccountStatus::Invalid(
-            "Spotify Client ID is missing; set [spotify] client_id".into(),
-        );
+        return AccountStatus::Invalid("Spotify Client ID is missing".into());
     };
     if account.client_id != client_id {
         invalidate(path);
@@ -428,7 +433,9 @@ fn parse_request_target(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn accept_callback(listener: &TcpListener) -> Result<Callback, String> {
+/// Accept one callback on the loopback listener, giving up at `CALLBACK_TIMEOUT`
+/// or as soon as `cancel` is raised.
+fn accept_callback(listener: &TcpListener, cancel: &AtomicBool) -> Result<Callback, String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("loopback callback listener nonblocking mode failed: {e}"))?;
@@ -437,6 +444,9 @@ fn accept_callback(listener: &TcpListener) -> Result<Callback, String> {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(SIGN_IN_CANCELLED.to_owned());
+                }
                 if Instant::now() >= deadline {
                     return Err("Spotify sign-in callback timed out; sign in again".to_owned());
                 }
@@ -508,11 +518,16 @@ fn open_browser(url: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot open browser with xdg-open: {e}"))
 }
 
-/// Run the browser PKCE flow: open the Spotify authorization URL, accept the
-/// fixed loopback callback, exchange the code, and cache owner-only credentials.
-pub fn sign_in(client_id: &str, account_path: &Path) -> Result<AccountToken, String> {
+/// Run the browser PKCE flow: open the Spotify authorization URL, accept a
+/// loopback callback, exchange the code, and cache owner-only credentials.
+/// Raising `cancel` ends the wait for the callback.
+pub fn sign_in(
+    client_id: &str,
+    account_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<AccountToken, String> {
     if client_id.is_empty() {
-        return Err("Spotify Client ID is missing; set [spotify] client_id".into());
+        return Err("Spotify Client ID is missing".into());
     }
     let (verifier, challenge) = pkce_pair()?;
     let state = random_token(24)?;
@@ -525,7 +540,7 @@ pub fn sign_in(client_id: &str, account_path: &Path) -> Result<AccountToken, Str
     let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
     let url = authorization_url(client_id, &redirect_uri, &state, &challenge);
     open_browser(&url)?;
-    let callback = accept_callback(&listener)?;
+    let callback = accept_callback(&listener, cancel)?;
     if let Some(error) = callback.error {
         return Err(format!("Spotify authorization was not granted: {error}"));
     }
@@ -645,9 +660,25 @@ mod tests {
         save_account(&path, &account).unwrap();
         assert_eq!(
             account_status(&path, None, 1_500),
-            AccountStatus::Invalid("Spotify Client ID is missing; set [spotify] client_id".into())
+            AccountStatus::Invalid("Spotify Client ID is missing".into())
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_cancelled_sign_in_gives_up_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        assert_eq!(
+            accept_callback(&listener, &cancel),
+            Err(SIGN_IN_CANCELLED.to_owned())
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            REGISTERED_REDIRECT_URI,
+            format!("http://127.0.0.1:8000{CALLBACK_PATH}")
+        );
     }
 
     #[test]

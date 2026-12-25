@@ -1,6 +1,6 @@
 # Implementation Plan: Pixamp
 
-Source spec: `GLOSSARY.md` (terms), `docs/adr/` (hard-to-reverse decisions) and the decisions below, settled in a design grill with the user on 2026-12-24.
+Source spec: `GLOSSARY.md` (terms), `docs/adr/` (hard-to-reverse decisions) and the decisions below, settled in design grills with the user on 2026-12-24 (Phases 1–3) and 2026-12-25 (Phase 4).
 
 ## Overview
 
@@ -44,8 +44,13 @@ Every frame is drawn on the CPU into an RGBA8 Canvas at Fat Pixel resolution (0.
 | Idle | dim to 20% after 5 min paused and untouched |
 | State | per instance under `~/.local/state/pixamp/`, caches under `~/.cache/pixamp/` |
 | Lifecycle | systemd user unit bound to `graphical-session.target`, `Restart=on-failure`; `bin/install` into `~/.local` |
-| Setup | none: no udev rule, no compositor config; systemd user unit restarts on failure |
-| CLI | `pixamp`, `--monitor`, `--config`, `--version`, `--help`; no socket |
+| Installation | none: no udev rule, no compositor config; systemd user unit restarts on failure |
+| CLI | `pixamp`, `--monitor`, `--config`, `--version`, `--help`; no socket, no subcommands (ADR-0008) |
+| Setup | Five Setup Steps on the Canvas, asking only for what is missing: Spotify App, Client ID, Sign In, Soloist API Key, Pairing; never writes `config.toml` (ADR-0008) |
+| Client ID | entered on the Canvas and stored in state beside `account.json`; a non-empty `[spotify] client_id` overrides it and hides the Spotify App and Client ID steps |
+| Text entry | PASTE and COPY through `wl-paste` and `wl-copy` child processes, the existing touch keyboard for typing; no `wl_keyboard` |
+| Redirect URI | registered as the literal `http://127.0.0.1:8000/pixamp/callback`; the callback keeps an ephemeral port |
+| Soloist API key | piped to `soloist setup-api-key` from its step; logout clears it |
 | Threads | no tokio |
 
 ## Task List
@@ -78,6 +83,32 @@ Every frame is drawn on the CPU into an RGBA8 Canvas at Fat Pixel resolution (0.
 
 ### Checkpoint: Complete
 - [ ] `bin/test` green, installed, screenshot verified, user ran the two setup steps.
+
+### Phase 4: Setup
+Settled in a design grill on 2026-12-25; the hard-to-reverse parts are in ADR-0008.
+
+- [x] T15 Client ID storage (`config.rs`, `spotify/auth.rs`, `spotify/service.rs`): the Client ID entered on the Canvas is stored beside `account.json`; the effective Client ID is a non-empty `[spotify] client_id`, else the stored one; logout keeps it; the "Client ID is missing" notice goes; unit tests for precedence, trimming and persistence.
+- [x] T16 Setup Steps (`model.rs`): `Screen::Setup` with Spotify App, Client ID and Soloist API Key; text fields, PASTE, NEXT gating (32 hex characters, non-empty key), BACK, SKIP and a cancelled sign-in; startup and sign-in events pick the first missing step; unit tests for gating and navigation.
+- [x] T17 Setup Screens (`layout.rs`, `draw.rs`): the three screens in Wide, Standard and Narrow with Spotify Attribution and Link Back, with the copy below in English and Thai; BACK replaces CLIENT ID in the Sign In Screen's button row; API KEY beside PAIR on the Idle Screen; goldens.
+- [x] T18 Clipboard (`spotify/service.rs`): PASTE through `wl-paste --no-newline` and COPY URI through `wl-copy`, run as child processes; failures as Notices.
+- [x] T19 Soloist API Key and Pairing (`spotify/soloist.rs`, `spotify/service.rs`): the key is piped to `soloist setup-api-key` from its step; a stored key is remembered and forgotten wherever Soloist's data is cleared; Pairing starts once the key is saved; API KEY reopens the step; `pixamp auth soloist-key`, `read_hidden_key` and the `stty` handling leave `main.rs` and `soloist.rs`.
+- [x] T20 Sign-in cancel (`spotify/auth.rs`, `spotify/service.rs`): BACK on the Sign In Screen cancels a pending sign-in in the callback poll loop.
+- [ ] T21 Docs and verification: README Spotify setup, config table and `pixamp --help`; on-glass run of the whole Setup on the Xeneon Edge.
+
+Setup copy (English; Thai follows the Omarchy language):
+
+| Setup Screen | Header | Text | Buttons |
+|---|---|---|---|
+| Spotify App | SPOTIFY APP | 1 Create an app, 2 Add the redirect URI, 3 Save, 4 Copy the Client ID, then `http://127.0.0.1:8000/pixamp/callback` | OPEN DASHBOARD (`dashboard/create`), COPY URI, NEXT |
+| Client ID | CLIENT ID | Paste the Client ID from your Spotify app's page | PASTE, BACK, NEXT, touch keyboard |
+| Sign In | SPOTIFY ACCOUNT | Sign in to Spotify with Pixamp's Spotify app | SIGN IN, BACK |
+| Soloist API Key | SOLOIST API KEY | Generate a key on the Soloist API Key page and paste it | OPEN DASHBOARD (`dashboard/soloist`), PASTE, SKIP, NEXT, touch keyboard; field masked |
+| Pairing | SPOTIFY DEVICE PAIRING | unchanged | CANCEL PAIR |
+| Idle Screen | | | API KEY beside PAIR; the footer strip cannot fit SOLOIST KEY |
+
+### Checkpoint: Setup
+- [ ] `bin/test` green.
+- [ ] On a fresh state directory, Setup completes by touch from Spotify App through Pairing and playback starts.
 
 ## Risks
 

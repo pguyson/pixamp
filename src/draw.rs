@@ -9,7 +9,9 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 use crate::canvas::{Canvas, Mask, Rect, Rgba, opaque};
 use crate::i18n;
 use crate::layout::{Hit, Layout, ScreenLayout};
-use crate::model::{BrowseView, EditorField, LEVEL_SECONDS, Model, Screen, State, format_time};
+use crate::model::{
+    BrowseView, EditorField, LEVEL_SECONDS, Model, Screen, SetupStep, State, format_time,
+};
 use crate::spotify::branding;
 use crate::spotify::web::{MusicKind, WebItem};
 use crate::sprites;
@@ -341,16 +343,16 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         screen_button(
             text,
             canvas,
-            screen_layout.dashboard,
-            Hit::Dashboard,
+            screen_layout.soloist_key,
+            Hit::SoloistKey,
             if m.expired_build {
                 "DOWNLOADS"
             } else {
-                "CLIENT ID"
+                "API KEY"
             },
             m,
             &palette,
-            true,
+            m.account_signed_in && m.playback_enabled && (m.pair_allowed || m.expired_build),
         );
     }
     for (index, label) in ["SEARCH", "LIBRARY", "QUEUE"].into_iter().enumerate() {
@@ -453,12 +455,13 @@ fn draw_art_square(canvas: &mut Canvas, cover: Rect, art: &crate::album::Art) {
 }
 
 fn header_notice(m: &Model) -> Option<&str> {
+    let on_setup = matches!(m.screen, Screen::Setup(_));
     m.notice
         .as_ref()
         .map(|(text, _)| text.as_str())
-        .or(m.unavailable_notice.as_deref())
+        .or(m.unavailable_notice.as_deref().filter(|_| !on_setup))
         .or_else(|| {
-            matches!(m.screen, Screen::SignIn)
+            (matches!(m.screen, Screen::SignIn) || on_setup)
                 .then_some(m.sign_in_notice.as_deref())
                 .flatten()
         })
@@ -501,6 +504,9 @@ pub(crate) fn screen_header_text(m: &Model) -> String {
         return notice.to_owned();
     }
     match &m.screen {
+        Screen::Setup(SetupStep::SpotifyApp) => "SPOTIFY APP".into(),
+        Screen::Setup(SetupStep::ClientId) => "CLIENT ID".into(),
+        Screen::Setup(SetupStep::SoloistKey) => "SOLOIST API KEY".into(),
         Screen::SignIn => "SPOTIFY ACCOUNT".into(),
         Screen::Pairing => "SPOTIFY DEVICE PAIRING".into(),
         Screen::Browse(view) => match view {
@@ -549,11 +555,14 @@ pub(crate) fn screen_text_px(l: &Layout) -> u32 {
 }
 
 fn screen_instruction_text(m: &Model) -> String {
+    let tr = |key| i18n::tr(lang(), key);
     match &m.screen {
-        Screen::SignIn => "Sign in to Spotify with Pixamp's Spotify app".into(),
-        Screen::Pairing => {
-            "On Spotify on your LAN, select Pixamp Spotify app and pair Pixamp".into()
-        }
+        Screen::SignIn if m.sign_in_pending => tr(i18n::Key::SignInWaiting),
+        Screen::SignIn => tr(i18n::Key::SignIn),
+        Screen::Pairing => tr(i18n::Key::Pairing),
+        Screen::Setup(SetupStep::SpotifyApp) => tr(i18n::Key::SetupAppActions),
+        Screen::Setup(SetupStep::ClientId) => tr(i18n::Key::SetupClientId),
+        Screen::Setup(SetupStep::SoloistKey) => tr(i18n::Key::SetupSoloistKey),
         Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
             let field = match editor.active_field {
                 EditorField::Name => "NAME",
@@ -668,7 +677,7 @@ fn hit_label(hit: Hit) -> &'static str {
         Hit::Logout => "LOGOUT",
         Hit::Pair => "PAIR",
         Hit::CancelPair => "CANCEL PAIR",
-        Hit::Dashboard => "CLIENT ID",
+        Hit::SoloistKey => "API KEY",
         Hit::LinkBack => "",
         Hit::PlaybackTab => "PLAYBACK",
         Hit::BrowseTab(crate::model::BrowseTab::Search) => "SEARCH",
@@ -717,6 +726,11 @@ fn hit_label(hit: Hit) -> &'static str {
         Hit::EditOwnPlaylist(_) => "EDIT",
         Hit::Confirm => "CONFIRM",
         Hit::ConfirmCancel => "CANCEL",
+        Hit::SetupNext => "NEXT",
+        Hit::Paste => "PASTE",
+        Hit::Skip => "SKIP",
+        Hit::OpenAppDashboard | Hit::OpenSoloistDashboard => "OPEN DASHBOARD",
+        Hit::CopyUri => "COPY URI",
     }
 }
 
@@ -747,7 +761,6 @@ fn action_enabled(m: &Model, hit: Hit) -> bool {
         | Hit::EditorDescription
         | Hit::TogglePublic
         | Hit::ToggleCollaborative
-        | Hit::Back
         | Hit::PagePrev
         | Hit::PageNext
         | Hit::PageSize(_)
@@ -756,10 +769,21 @@ fn action_enabled(m: &Model, hit: Hit) -> bool {
         | Hit::TagNew
         | Hit::TagHipster
         | Hit::ConfirmCancel
-        | Hit::CancelPair => true,
+        | Hit::CancelPair
+        | Hit::Paste
+        | Hit::Skip
+        | Hit::OpenAppDashboard
+        | Hit::OpenSoloistDashboard
+        | Hit::CopyUri => true,
+        // BACK on the Sign In Screen leads to the Client ID step, which a
+        // Client ID pinned in config does not have.
+        Hit::Back => !matches!(m.screen, Screen::SignIn) || m.client_id_editable,
+        Hit::SetupNext => m.setup_next_ready(),
         Hit::PlaybackTab => m.account_signed_in && m.playback_enabled,
-        Hit::SignIn => !m.account_signed_in,
-        Hit::Dashboard => true,
+        Hit::SignIn => !m.account_signed_in && !m.sign_in_pending,
+        Hit::SoloistKey => {
+            m.account_signed_in && m.playback_enabled && (m.pair_allowed || m.expired_build)
+        }
         Hit::Pair => m.account_signed_in && m.playback_enabled && m.pair_allowed,
         Hit::Logout => m.account_signed_in,
         Hit::LinkBack => true,
@@ -887,6 +911,44 @@ fn draw_screen(
             now,
         );
     }
+    if sl.setup_uri.w > 0 {
+        line(
+            text,
+            canvas,
+            crate::spotify::auth::REGISTERED_REDIRECT_URI,
+            st(px, Weight::SemiBold, ink(3), Align::Left),
+            sl.setup_uri,
+            now,
+        );
+    }
+    if sl.setup_field.w > 0 {
+        bevel(
+            canvas,
+            sl.setup_field,
+            opaque(palette.bg[1]),
+            opaque(palette.bg[3]),
+            opaque(palette.ink[0]),
+        );
+        // The Soloist API Key is never drawn; the Client ID is not a secret.
+        let shown = match &m.screen {
+            Screen::Setup(SetupStep::ClientId) => m.setup_client_id.clone(),
+            Screen::Setup(SetupStep::SoloistKey) => "*".repeat(m.setup_soloist_key.chars().count()),
+            _ => String::new(),
+        };
+        line(
+            text,
+            canvas,
+            &shown,
+            st(px, Weight::Regular, ink(3), Align::Left),
+            Rect::new(
+                sl.setup_field.x + 2,
+                sl.setup_field.y,
+                (sl.setup_field.w - 4).max(1),
+                sl.setup_field.h,
+            ),
+            now,
+        );
+    }
     if sl.cover.w > 0 {
         match &m.browse_art {
             Some(art) => draw_art_square(canvas, sl.cover, art),
@@ -1001,16 +1063,6 @@ fn draw_screen(
         m,
         palette,
         !m.account_signed_in,
-    );
-    screen_button(
-        text,
-        canvas,
-        sl.dashboard,
-        Hit::Dashboard,
-        "CLIENT ID",
-        m,
-        palette,
-        true,
     );
     screen_button(
         text,

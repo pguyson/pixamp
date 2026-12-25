@@ -31,3 +31,15 @@ Tracked here; design and rationale in `tasks/plan.md`.
 
 ## Checkpoint: Complete
 - [x] `bin/test` green, installed, windowed run verified
+
+## Phase 4: Setup
+- [x] T15 Client ID in state, `[spotify] client_id` override
+- [x] T16 `model.rs`: Setup Steps, fields, NEXT gating, navigation
+- [x] T17 `layout.rs`, `draw.rs`: Setup Screens, en/th copy, goldens
+- [x] T18 Clipboard through `wl-paste` and `wl-copy`
+- [x] T19 Soloist API Key step, Pairing chaining, `auth soloist-key` removed
+- [x] T20 Cancel pending sign-in on BACK
+- [ ] T21 README, `--help`, on-glass run (README and `--help` done; on-glass run pending)
+
+## Checkpoint: Setup
+- [ ] Fresh state directory: Setup completes by touch through Pairing and playback starts

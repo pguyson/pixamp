@@ -12,6 +12,12 @@ pub enum Key {
     Idle,
     Level,
     MinutesToNext,
+    SetupAppActions,
+    SetupClientId,
+    SetupSoloistKey,
+    SignIn,
+    SignInWaiting,
+    Pairing,
 }
 
 /// The Omarchy language code, for example `en` or `th`. Read once.
@@ -36,6 +42,30 @@ pub fn tr(lang: &str, key: Key) -> String {
         (Key::Level, _) => "LV".to_string(),
         (Key::MinutesToNext, false) => "{n} min to next level".to_string(),
         (Key::MinutesToNext, true) => "อีก {n} นาทีถึงเลเวลถัดไป".to_string(),
+        (Key::SetupAppActions, false) => {
+            "1 Create an app   2 Add the redirect URI   3 Save   4 Copy the Client ID".to_string()
+        }
+        (Key::SetupAppActions, true) => {
+            "1 สร้างแอป   2 เพิ่ม redirect URI   3 บันทึก   4 คัดลอก Client ID".to_string()
+        }
+        (Key::SetupClientId, false) => {
+            "Paste the Client ID from your Spotify app's page".to_string()
+        }
+        (Key::SetupClientId, true) => "วาง Client ID จากหน้าแอป Spotify ของคุณ".to_string(),
+        (Key::SetupSoloistKey, false) => {
+            "Generate a key on the Soloist API Key page and paste it".to_string()
+        }
+        (Key::SetupSoloistKey, true) => "สร้างคีย์ที่หน้า Soloist API Key แล้ววางที่นี่".to_string(),
+        (Key::SignIn, false) => "Sign in to Spotify with Pixamp's Spotify app".to_string(),
+        (Key::SignIn, true) => "ลงชื่อเข้าใช้ Spotify ด้วยแอป Spotify ของ Pixamp".to_string(),
+        (Key::SignInWaiting, false) => "Waiting for Spotify in your browser".to_string(),
+        (Key::SignInWaiting, true) => "กำลังรอ Spotify ในเบราว์เซอร์".to_string(),
+        (Key::Pairing, false) => {
+            "On Spotify on your LAN, select Pixamp Spotify app and pair Pixamp".to_string()
+        }
+        (Key::Pairing, true) => {
+            "เปิด Spotify ในเครือข่ายเดียวกัน เลือกแอป Spotify ของ Pixamp แล้วจับคู่ Pixamp".to_string()
+        }
     }
 }
 
@@ -57,5 +87,11 @@ mod tests {
         assert_eq!(tr("th-TH", Key::MinutesToNext), "อีก {n} นาทีถึงเลเวลถัดไป");
         assert_eq!(tr("da", Key::Idle), "Nothing playing");
         assert_eq!(tr("en", Key::Level), tr("th", Key::Level));
+        assert_eq!(
+            tr("th", Key::SetupClientId),
+            "วาง Client ID จากหน้าแอป Spotify ของคุณ"
+        );
+        assert_eq!(tr("da", Key::SignIn), tr("en", Key::SignIn));
+        assert_ne!(tr("en", Key::Pairing), tr("th", Key::Pairing));
     }
 }

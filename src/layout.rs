@@ -6,7 +6,7 @@
 //! monitor, the scale factor is simply how many times bigger the monitor is.
 
 use crate::canvas::Rect;
-use crate::model::{BrowseTab, BrowseView, Screen};
+use crate::model::{BrowseTab, BrowseView, Screen, SetupStep};
 use crate::spotify::branding::exclusion_zone;
 use crate::spotify::web::MusicKind;
 
@@ -45,7 +45,7 @@ pub enum Hit {
     Logout,
     Pair,
     CancelPair,
-    Dashboard,
+    SoloistKey,
     LinkBack,
     PlaybackTab,
     BrowseTab(BrowseTab),
@@ -89,6 +89,13 @@ pub enum Hit {
     EditOwnPlaylist(usize),
     Confirm,
     ConfirmCancel,
+    // Setup Screens.
+    SetupNext,
+    Paste,
+    Skip,
+    OpenAppDashboard,
+    OpenSoloistDashboard,
+    CopyUri,
 }
 
 /// Where everything sits, in Fat Pixels of one grid.
@@ -496,17 +503,35 @@ pub struct ScreenLayout {
     pub sign_in: Rect,
     pub logout: Rect,
     pub pair: Rect,
-    pub dashboard: Rect,
+    /// Idle Screen SOLOIST KEY (or DOWNLOADS) control beside PAIR.
+    pub soloist_key: Rect,
     pub cancel_pair: Rect,
     /// Playback Canvas header tabs (Browse Search/Library/Queue).
     pub playback_tabs: [Rect; 3],
     /// Pairing screen LAN instruction text box (non-touch).
     pub instruction: Rect,
+    /// Spotify App step redirect URI line (non-touch).
+    pub setup_uri: Rect,
+    /// Client ID and Soloist API Key step field line (non-touch).
+    pub setup_field: Rect,
     /// Persistent/transient notice strip box.
     pub notice: Rect,
     /// Album/song cover art box on item pages/lists (square, uncropped).
     pub cover: Rect,
     pub playback_tab: Rect,
+}
+
+/// Keys on the touch keyboard: 26 letters, 10 digits, space, hyphen,
+/// apostrophe, backspace and submit.
+const KEYBOARD_KEYS: usize = 41;
+/// Tallest a key is drawn. The entry screens have height to spare and no
+/// list to fit, so their keys stop growing here.
+const MAX_KEY_H: i32 = 44;
+
+/// Rows the touch keyboard needs inside `inner_w` Fat Pixels.
+fn keyboard_rows(inner_w: i32) -> i32 {
+    let cols = (inner_w / 38).clamp(6, 12);
+    KEYBOARD_KEYS.div_ceil(cols as usize) as i32
 }
 
 impl ScreenLayout {
@@ -534,10 +559,12 @@ impl ScreenLayout {
             sign_in: zero,
             logout: zero,
             pair: zero,
-            dashboard: zero,
+            soloist_key: zero,
             cancel_pair: zero,
             playback_tabs: [zero; 3],
             instruction: zero,
+            setup_uri: zero,
+            setup_field: zero,
             notice: zero,
             cover: zero,
             playback_tab: zero,
@@ -732,11 +759,11 @@ impl ScreenLayout {
                 screen_layout.logout = Rect::new(logout_x, footer_y, logout_w, 24);
                 if strip >= 3 {
                     screen_layout.pair = Rect::new(status.x, footer_y, pair_w.max(1), 24);
-                    screen_layout.dashboard =
+                    screen_layout.soloist_key =
                         Rect::new(status.x + pair_w.max(1) + gap, footer_y, dash_w.max(1), 24);
                 } else {
                     screen_layout.pair = Rect::new(0, 0, 0, 0);
-                    screen_layout.dashboard = Rect::new(0, 0, 0, 0);
+                    screen_layout.soloist_key = Rect::new(0, 0, 0, 0);
                 }
             } else {
                 let logout_w = 40.min(status.w);
@@ -772,6 +799,11 @@ impl ScreenLayout {
             let gap = if compact { 2 } else { 4 };
             let item_h = compact_h.max(10);
             let item_gap = 1;
+            // Screens made of a few rows and no list have room for
+            // full-height buttons however short the window.
+            let roomy = matches!(screen, Screen::SignIn | Screen::Pairing | Screen::Setup(_))
+                && available_h >= 120;
+            let (button_h, gap) = if roomy { (24, 4) } else { (button_h, gap) };
             let mut y = body_y;
             match screen {
                 Screen::SignIn => {
@@ -781,8 +813,58 @@ impl ScreenLayout {
                     let available = gw - 2 * margin;
                     let button_w = ((available - gap) / 2).max(1);
                     screen_layout.sign_in = Rect::new(margin, row_y, button_w, button_h);
-                    screen_layout.dashboard =
+                    screen_layout.back =
                         Rect::new(margin + button_w + gap, row_y, button_w, button_h);
+                }
+                Screen::Setup(step) => {
+                    // One text line per row: the step's instruction, then the
+                    // redirect URI or the field the touch keyboard edits.
+                    let px = (12.0 * layout.factor).round() as i32;
+                    let text_h = px + if compact && !roomy { 4 } else { 6 };
+                    let inner_w = gw - 2 * margin;
+                    screen_layout.instruction = Rect::new(margin, y, inner_w, text_h);
+                    let mut row_y = screen_layout.instruction.bottom() + gap;
+                    match step {
+                        SetupStep::SpotifyApp => {
+                            screen_layout.setup_uri = Rect::new(margin, row_y, inner_w, text_h);
+                            row_y += text_h + gap;
+                            screen_layout.action_row(
+                                margin,
+                                row_y,
+                                button_h,
+                                gap,
+                                &[Hit::OpenAppDashboard, Hit::CopyUri, Hit::SetupNext],
+                            );
+                        }
+                        SetupStep::ClientId | SetupStep::SoloistKey => {
+                            screen_layout.setup_field = Rect::new(margin, row_y, inner_w, text_h);
+                            row_y += text_h + gap;
+                            // The keyboard fills the height the button row
+                            // leaves, with keys at most `MAX_KEY_H` tall.
+                            let left = bottom.saturating_sub(row_y + button_h + gap).max(20);
+                            let rows = keyboard_rows(inner_w);
+                            let keys_h = left.min(rows * MAX_KEY_H + (rows - 1) * item_gap);
+                            let keys_bottom =
+                                screen_layout.keyboard(margin, row_y, keys_h, compact_h, item_gap);
+                            let hits: &[Hit] = match step {
+                                SetupStep::ClientId => &[Hit::Paste, Hit::Back, Hit::SetupNext],
+                                SetupStep::SoloistKey => &[
+                                    Hit::OpenSoloistDashboard,
+                                    Hit::Paste,
+                                    Hit::Skip,
+                                    Hit::SetupNext,
+                                ],
+                                SetupStep::SpotifyApp => &[],
+                            };
+                            screen_layout.action_row(
+                                margin,
+                                keys_bottom + gap,
+                                button_h,
+                                gap,
+                                hits,
+                            );
+                        }
+                    }
                 }
                 Screen::Pairing => {
                     screen_layout.instruction =
@@ -1147,7 +1229,7 @@ impl ScreenLayout {
             (self.logout, Hit::Logout),
             (self.pair, Hit::Pair),
             (self.cancel_pair, Hit::CancelPair),
-            (self.dashboard, Hit::Dashboard),
+            (self.soloist_key, Hit::SoloistKey),
             (self.link_back, Hit::LinkBack),
             (self.back, Hit::Back),
             (self.page_prev, Hit::PagePrev),
@@ -1358,9 +1440,11 @@ mod tests {
             sl.sign_in,
             sl.logout,
             sl.pair,
-            sl.dashboard,
+            sl.soloist_key,
             sl.cancel_pair,
             sl.instruction,
+            sl.setup_uri,
+            sl.setup_field,
             sl.notice,
             sl.cover,
             sl.playback_tab,
@@ -1411,6 +1495,9 @@ mod tests {
             Screen::Pairing,
             Screen::Playback,
             Screen::Idle,
+            Screen::Setup(crate::model::SetupStep::SpotifyApp),
+            Screen::Setup(crate::model::SetupStep::ClientId),
+            Screen::Setup(crate::model::SetupStep::SoloistKey),
             Screen::Browse(BrowseView::Search {
                 kind: MusicKind::Track,
                 query: "q".into(),

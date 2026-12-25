@@ -26,6 +26,9 @@ pub const DIM_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A notice stays on the Canvas this long.
 pub const NOTICE_FOR: Duration = Duration::from_secs(4);
 
+/// Most characters a Setup Step's field holds.
+const SETUP_TEXT_MAX: usize = 128;
+
 /// The Record turns at 33 1/3 rpm while the Player plays.
 const RECORD_SPEED: f32 = std::f32::consts::TAU * 200.0 / 360.0;
 
@@ -69,7 +72,10 @@ impl Listening {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Screen {
-    /// Account token absent/invalid; only Sign In is offered.
+    /// A Setup Step with its own Setup Screen: Spotify App, Client ID or
+    /// Soloist API Key.
+    Setup(SetupStep),
+    /// The Sign In step: no Account is signed in and a Client ID is known.
     SignIn,
     /// Spotify playback unavailable (unpaired, expired build, owner conflict,
     /// non-owner playback disabled, paused/idle Stopped session).
@@ -86,6 +92,15 @@ impl Screen {
     pub fn is_browse(&self) -> bool {
         matches!(self, Screen::Browse(_))
     }
+}
+
+/// The Setup Steps shown on their own Setup Screen, besides Sign In and
+/// Pairing, which have theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    SpotifyApp,
+    ClientId,
+    SoloistKey,
 }
 
 /// Root Browse tabs: Search, Library, Queue.
@@ -259,8 +274,18 @@ pub struct Model {
     pub expired_build: bool,
     /// Whether touch pairing is offered on this signed-in unavailable screen.
     pub pair_allowed: bool,
-    /// Persistent Account Sign In notice (expired refresh token/invalid_grant).
+    /// Persistent Setup Step or Sign In notice in the screen header.
     pub sign_in_notice: Option<String>,
+    /// Text in the Client ID step's field: the current Client ID when the
+    /// person came back from the Sign In Screen.
+    pub setup_client_id: String,
+    /// Whether the Canvas may change the Client ID; false when `[spotify]
+    /// client_id` pins it.
+    pub client_id_editable: bool,
+    /// Text in the Soloist API Key step's field. Never drawn unmasked.
+    pub setup_soloist_key: String,
+    /// Whether a sign-in attempt is awaited from the browser.
+    pub sign_in_pending: bool,
     /// Soloist LAN pairing instruction active screen flag.
     pub pairing_active: bool,
     /// Destructive mutation awaiting confirmation.
@@ -315,6 +340,10 @@ impl Model {
             expired_build: false,
             pair_allowed: false,
             sign_in_notice: None,
+            setup_client_id: String::new(),
+            client_id_editable: true,
+            setup_soloist_key: String::new(),
+            sign_in_pending: false,
             pairing_active: false,
             confirmation: None,
             back_stack: Vec::new(),
@@ -389,6 +418,8 @@ impl Model {
             WorkerEvent::Account(AccountUi::SignedIn { playback_enabled }) => {
                 self.account_signed_in = true;
                 self.playback_enabled = playback_enabled;
+                self.sign_in_pending = false;
+                self.setup_soloist_key.clear();
                 self.sign_in_notice = None;
                 self.unavailable_notice = None;
                 self.expired_build = false;
@@ -408,26 +439,47 @@ impl Model {
                 }
                 self.wake(now);
             }
-            WorkerEvent::Account(AccountUi::SignIn { notice }) => {
-                self.account_signed_in = false;
-                self.playback_enabled = false;
-                self.sign_in_notice = notice;
-                self.unavailable_notice = None;
-                self.expired_build = false;
-                self.pair_allowed = false;
-                self.pairing_active = false;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
-                self.screen = Screen::SignIn;
-                self.player = None;
-                self.art = None;
-                self.art_for = None;
-                self.browse_art = None;
-                self.browse_art_for = None;
-                self.seek_drag = None;
-                self.pressed = None;
+            WorkerEvent::Account(AccountUi::SignIn {
+                notice,
+                client_id,
+                client_id_editable,
+            }) => {
+                self.setup_client_id = client_id;
+                self.client_id_editable = client_id_editable;
+                self.sign_out(Screen::SignIn, notice, now);
+            }
+            WorkerEvent::Account(AccountUi::Setup { step, notice }) => {
+                self.sign_in_pending = false;
+                match step {
+                    // Signed in: the Soloist API Key step follows Sign In.
+                    SetupStep::SoloistKey => {
+                        self.sign_in_notice = notice;
+                        self.setup_soloist_key.clear();
+                        self.confirmation = None;
+                        self.pending_add_track_uri = None;
+                        self.back_stack.clear();
+                        self.detail_item = None;
+                        self.pressed = None;
+                        self.screen = Screen::Setup(step);
+                        self.wake(now);
+                    }
+                    SetupStep::SpotifyApp | SetupStep::ClientId => {
+                        self.sign_out(Screen::Setup(step), notice, now);
+                    }
+                }
+            }
+            WorkerEvent::SoloistKeySaved => {
+                // Pairing follows at once; the key leaves the Canvas with it.
+                self.setup_soloist_key.clear();
+                self.wake(now);
+            }
+            WorkerEvent::Pasted { step, text } => {
+                if self.screen == Screen::Setup(step)
+                    && let Some(field) = self.setup_field(step)
+                {
+                    *field = text.chars().take(SETUP_TEXT_MAX).collect();
+                    self.sign_in_notice = None;
+                }
                 self.wake(now);
             }
             WorkerEvent::Playback(event) => match event {
@@ -435,7 +487,7 @@ impl Model {
                     self.apply_event(&Event::Player(snapshot.clone()), now);
                     match &self.screen {
                         Screen::Browse(_) => {}
-                        Screen::SignIn | Screen::Pairing => {}
+                        Screen::SignIn | Screen::Pairing | Screen::Setup(_) => {}
                         Screen::Playback | Screen::Idle => {
                             if self.account_signed_in && self.playback_enabled {
                                 if snapshot.has_track() {
@@ -821,7 +873,11 @@ impl Model {
                 annotate(&mut data.items, uri, saved);
             }
             Screen::Browse(BrowseView::PlaylistEditor(_)) => {}
-            Screen::SignIn | Screen::Idle | Screen::Playback | Screen::Pairing => {}
+            Screen::SignIn
+            | Screen::Idle
+            | Screen::Playback
+            | Screen::Pairing
+            | Screen::Setup(_) => {}
         }
         annotate(&mut self.queue_upcoming, uri, saved);
     }
@@ -845,6 +901,15 @@ impl Model {
                     field.push(ch);
                 }
             }
+            Screen::Setup(step) => {
+                let step = *step;
+                if let Some(field) = self.setup_field(step)
+                    && field.chars().count() < SETUP_TEXT_MAX
+                {
+                    field.push(ch);
+                    self.sign_in_notice = None;
+                }
+            }
             _ => {}
         }
     }
@@ -857,6 +922,13 @@ impl Model {
             }
             Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
                 editor.active_text_mut().pop();
+            }
+            Screen::Setup(step) => {
+                let step = *step;
+                if let Some(field) = self.setup_field(step) {
+                    field.pop();
+                    self.sign_in_notice = None;
+                }
             }
             _ => {}
         }
@@ -925,8 +997,101 @@ impl Model {
                     }),
                 }
             }
+            Screen::Setup(step) => {
+                let step = *step;
+                self.setup_next(step).into_iter().next()
+            }
             _ => None,
         }
+    }
+
+    /// The Setup Step's field the touch keyboard and PASTE edit.
+    fn setup_field(&mut self, step: SetupStep) -> Option<&mut String> {
+        match step {
+            SetupStep::ClientId => Some(&mut self.setup_client_id),
+            SetupStep::SoloistKey => Some(&mut self.setup_soloist_key),
+            SetupStep::SpotifyApp => None,
+        }
+    }
+
+    /// Whether NEXT on the current Setup Screen has what the step needs.
+    pub fn setup_next_ready(&self) -> bool {
+        match &self.screen {
+            Screen::Setup(SetupStep::SpotifyApp) => true,
+            Screen::Setup(SetupStep::ClientId) => {
+                crate::config::is_client_id(self.setup_client_id.trim())
+            }
+            Screen::Setup(SetupStep::SoloistKey) => !self.setup_soloist_key.trim().is_empty(),
+            _ => false,
+        }
+    }
+
+    /// NEXT, or the keyboard's submit, on `step`: move on to the next Setup
+    /// Step, or hand the entered text to the worker once the step is complete.
+    fn setup_next(&mut self, step: SetupStep) -> Vec<UiCommand> {
+        if self.screen != Screen::Setup(step) || !self.setup_next_ready() {
+            return Vec::new();
+        }
+        match step {
+            SetupStep::SpotifyApp => {
+                self.sign_in_notice = None;
+                self.screen = Screen::Setup(SetupStep::ClientId);
+                Vec::new()
+            }
+            SetupStep::ClientId => vec![UiCommand::SaveClientId {
+                client_id: self.setup_client_id.trim().to_owned(),
+            }],
+            SetupStep::SoloistKey => vec![UiCommand::SaveSoloistKey {
+                key: self.setup_soloist_key.trim().to_owned(),
+            }],
+        }
+    }
+
+    /// BACK on a Setup Screen: Sign In returns to Client ID, giving up a
+    /// sign-in attempt still awaited, and Client ID returns to Spotify App.
+    /// A Client ID pinned in config has no step to return to.
+    fn setup_back(&mut self) -> Option<Vec<UiCommand>> {
+        let previous = match &self.screen {
+            Screen::SignIn if self.client_id_editable => SetupStep::ClientId,
+            Screen::Setup(SetupStep::ClientId) => SetupStep::SpotifyApp,
+            _ => return None,
+        };
+        let commands = if self.sign_in_pending {
+            vec![UiCommand::CancelSignIn]
+        } else {
+            Vec::new()
+        };
+        self.sign_in_pending = false;
+        self.sign_in_notice = None;
+        self.screen = Screen::Setup(previous);
+        Some(commands)
+    }
+
+    /// No Account is signed in: drop everything a session held and show
+    /// `screen`, which carries `notice` in its header.
+    fn sign_out(&mut self, screen: Screen, notice: Option<String>, now: Instant) {
+        self.account_signed_in = false;
+        self.playback_enabled = false;
+        self.sign_in_pending = false;
+        self.sign_in_notice = notice;
+        self.unavailable_notice = None;
+        self.expired_build = false;
+        self.pair_allowed = false;
+        self.pairing_active = false;
+        self.setup_soloist_key.clear();
+        self.confirmation = None;
+        self.pending_add_track_uri = None;
+        self.back_stack.clear();
+        self.detail_item = None;
+        self.screen = screen;
+        self.player = None;
+        self.art = None;
+        self.art_for = None;
+        self.browse_art = None;
+        self.browse_art_for = None;
+        self.seek_drag = None;
+        self.pressed = None;
+        self.wake(now);
     }
 
     /// Activate a playground field, toggle playlist privacy/collaboration, or
@@ -941,7 +1106,11 @@ impl Model {
         }
         match hit {
             Hit::SignIn => {
-                if matches!(self.screen, Screen::SignIn) && !self.account_signed_in {
+                if matches!(self.screen, Screen::SignIn)
+                    && !self.account_signed_in
+                    && !self.sign_in_pending
+                {
+                    self.sign_in_pending = true;
                     vec![UiCommand::SignIn]
                 } else {
                     Vec::new()
@@ -951,7 +1120,7 @@ impl Model {
                 let logout_shown = match &self.screen {
                     Screen::Browse(_) => self.confirmation.is_none(),
                     Screen::Playback | Screen::Idle => true,
-                    Screen::SignIn | Screen::Pairing => false,
+                    Screen::SignIn | Screen::Pairing | Screen::Setup(_) => false,
                 };
                 if self.account_signed_in && logout_shown {
                     vec![UiCommand::Logout]
@@ -977,14 +1146,69 @@ impl Model {
                     Vec::new()
                 }
             }
-            Hit::Dashboard => {
-                if matches!(self.screen, Screen::SignIn | Screen::Idle) {
+            Hit::SoloistKey => {
+                if !matches!(self.screen, Screen::Idle)
+                    || !self.account_signed_in
+                    || !self.playback_enabled
+                {
+                    return Vec::new();
+                }
+                if self.expired_build {
                     vec![UiCommand::OpenUrl(
-                        if matches!(self.screen, Screen::Idle) && self.expired_build {
-                            crate::spotify::soloist::DOWNLOADS_URL.into()
-                        } else {
-                            crate::spotify::soloist::DASHBOARD_URL.into()
-                        },
+                        crate::spotify::soloist::DOWNLOADS_URL.into(),
+                    )]
+                } else if self.pair_allowed {
+                    // The Idle Screen's way back into Setup: replace the key.
+                    self.sign_in_notice = None;
+                    self.setup_soloist_key.clear();
+                    self.screen = Screen::Setup(SetupStep::SoloistKey);
+                    Vec::new()
+                } else {
+                    Vec::new()
+                }
+            }
+            Hit::SetupNext => match &self.screen {
+                Screen::Setup(step) => self.setup_next(*step),
+                _ => Vec::new(),
+            },
+            Hit::Paste => match &self.screen {
+                Screen::Setup(step @ (SetupStep::ClientId | SetupStep::SoloistKey)) => {
+                    vec![UiCommand::Paste { step: *step }]
+                }
+                _ => Vec::new(),
+            },
+            Hit::Skip => {
+                if matches!(self.screen, Screen::Setup(SetupStep::SoloistKey)) {
+                    self.setup_soloist_key.clear();
+                    self.sign_in_notice = None;
+                    self.screen = Screen::Idle;
+                    vec![UiCommand::SkipSoloistKey]
+                } else {
+                    Vec::new()
+                }
+            }
+            Hit::OpenAppDashboard => {
+                if matches!(self.screen, Screen::Setup(SetupStep::SpotifyApp)) {
+                    vec![UiCommand::OpenUrl(
+                        crate::spotify::service::CREATE_APP_URL.into(),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+            Hit::OpenSoloistDashboard => {
+                if matches!(self.screen, Screen::Setup(SetupStep::SoloistKey)) {
+                    vec![UiCommand::OpenUrl(
+                        crate::spotify::soloist::DASHBOARD_URL.into(),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+            Hit::CopyUri => {
+                if matches!(self.screen, Screen::Setup(SetupStep::SpotifyApp)) {
+                    vec![UiCommand::CopyText(
+                        crate::spotify::auth::REGISTERED_REDIRECT_URI.into(),
                     )]
                 } else {
                     Vec::new()
@@ -1034,6 +1258,9 @@ impl Model {
             Hit::PageNext => self.page_next(),
             Hit::PageSize(size) => self.page_size(size),
             Hit::Back => {
+                if let Some(commands) = self.setup_back() {
+                    return commands;
+                }
                 if !self.screen.is_browse() {
                     return Vec::new();
                 }
@@ -2219,6 +2446,162 @@ mod tests {
         m.apply_event(&Event::Player(next), now + Duration::from_secs(600));
         assert_eq!(m.art_for, None);
         assert_eq!(m.last_activity, now + Duration::from_secs(600));
+    }
+
+    fn setup_model(screen: Screen) -> Model {
+        let mut m = Model::new(
+            crate::palette::derive(&theme::fallback()),
+            0.0,
+            Instant::now(),
+        );
+        m.screen = screen;
+        m
+    }
+
+    #[test]
+    fn setup_next_hands_over_only_a_complete_step() {
+        let mut m = setup_model(Screen::Setup(SetupStep::SpotifyApp));
+        let now = m.last_activity;
+        assert_eq!(m.press_screen(Hit::SetupNext, now), Vec::<UiCommand>::new());
+        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
+        m.setup_client_id = "abc".into();
+        assert!(!m.setup_next_ready());
+        assert_eq!(m.press_screen(Hit::SetupNext, now), Vec::<UiCommand>::new());
+        let id = "0123456789abcdef0123456789ABCDEF";
+        m.apply_worker_event(
+            &WorkerEvent::Pasted {
+                step: SetupStep::ClientId,
+                text: format!("  {id}\n"),
+            },
+            now,
+        );
+        assert_eq!(
+            m.press_screen(Hit::SetupNext, now),
+            vec![UiCommand::SaveClientId {
+                client_id: id.into()
+            }]
+        );
+        // A paste meant for another step leaves this screen's field alone.
+        m.screen = Screen::Setup(SetupStep::SoloistKey);
+        m.apply_worker_event(
+            &WorkerEvent::Pasted {
+                step: SetupStep::ClientId,
+                text: "leak".into(),
+            },
+            now,
+        );
+        assert!(m.setup_soloist_key.is_empty());
+        for ch in "k3y-".chars() {
+            m.keyboard_char(ch);
+        }
+        m.keyboard_char('é');
+        assert_eq!(m.setup_soloist_key, "k3y-");
+        assert_eq!(
+            m.keyboard_submit(),
+            Some(UiCommand::SaveSoloistKey { key: "k3y-".into() })
+        );
+    }
+
+    #[test]
+    fn setup_screens_walk_back_and_skip_the_way_the_glossary_says() {
+        let mut m = setup_model(Screen::SignIn);
+        m.sign_in_pending = true;
+        let now = m.last_activity;
+        assert_eq!(m.press_screen(Hit::SignIn, now), Vec::<UiCommand>::new());
+        assert_eq!(
+            m.press_screen(Hit::Back, now),
+            vec![UiCommand::CancelSignIn]
+        );
+        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
+        assert!(!m.sign_in_pending);
+        m.sign_in_pending = false;
+        assert_eq!(m.press_screen(Hit::SignIn, now), Vec::<UiCommand>::new());
+        m.screen = Screen::SignIn;
+        assert_eq!(m.press_screen(Hit::SignIn, now), vec![UiCommand::SignIn]);
+        assert!(m.sign_in_pending);
+        m.sign_in_pending = false;
+        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
+        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
+        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
+        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
+        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
+        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
+        // A Client ID pinned in config leaves the Sign In Screen no step to
+        // go back to.
+        m.screen = Screen::SignIn;
+        m.client_id_editable = false;
+        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
+        assert_eq!(m.screen, Screen::SignIn);
+        // SKIP leaves the Soloist API Key step for the Idle Screen, key forgotten.
+        m.account_signed_in = true;
+        m.playback_enabled = true;
+        m.screen = Screen::Setup(SetupStep::SoloistKey);
+        m.setup_soloist_key = "half-entered".into();
+        assert_eq!(
+            m.press_screen(Hit::Skip, now),
+            vec![UiCommand::SkipSoloistKey]
+        );
+        assert_eq!(m.screen, Screen::Idle);
+        assert!(m.setup_soloist_key.is_empty());
+        // The Idle Screen's SOLOIST KEY returns to that step, and DOWNLOADS
+        // replaces it for an expired build.
+        m.pair_allowed = true;
+        assert_eq!(
+            m.press_screen(Hit::SoloistKey, now),
+            Vec::<UiCommand>::new()
+        );
+        assert_eq!(m.screen, Screen::Setup(SetupStep::SoloistKey));
+        m.screen = Screen::Idle;
+        m.expired_build = true;
+        assert_eq!(
+            m.press_screen(Hit::SoloistKey, now),
+            vec![UiCommand::OpenUrl(
+                crate::spotify::soloist::DOWNLOADS_URL.into()
+            )]
+        );
+    }
+
+    #[test]
+    fn account_events_pick_the_setup_screen_the_account_state_calls_for() {
+        let mut m = setup_model(Screen::Playback);
+        let now = m.last_activity;
+        let id = "0123456789abcdef0123456789abcdef";
+        m.apply_worker_event(
+            &WorkerEvent::Account(AccountUi::Setup {
+                step: SetupStep::SpotifyApp,
+                notice: None,
+            }),
+            now,
+        );
+        assert!(!m.account_signed_in);
+        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
+        m.apply_worker_event(
+            &WorkerEvent::Account(AccountUi::SignIn {
+                notice: None,
+                client_id: id.into(),
+                client_id_editable: true,
+            }),
+            now,
+        );
+        assert_eq!(m.screen, Screen::SignIn);
+        assert_eq!(m.setup_client_id, id);
+        m.apply_worker_event(
+            &WorkerEvent::Account(AccountUi::SignedIn {
+                playback_enabled: true,
+            }),
+            now,
+        );
+        m.setup_soloist_key = "typed before the step was announced".into();
+        m.apply_worker_event(
+            &WorkerEvent::Account(AccountUi::Setup {
+                step: SetupStep::SoloistKey,
+                notice: None,
+            }),
+            now,
+        );
+        assert!(m.account_signed_in);
+        assert_eq!(m.screen, Screen::Setup(SetupStep::SoloistKey));
+        assert!(m.setup_soloist_key.is_empty());
     }
 
     #[test]

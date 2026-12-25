@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 use pixamp::config::{self, Config};
 use pixamp::i18n;
 use pixamp::model::Model;
-use pixamp::spotify::{service, soloist};
+use pixamp::spotify::service;
 use pixamp::{audio, look, palette, status, text, theme, wayland};
 
 const USAGE: &str = "\
@@ -20,13 +20,11 @@ pixamp: a retro pixel controller and visualizer for Spotify playback
 
 USAGE:
     pixamp [--monitor <description>] [--config <file>]
-    pixamp auth soloist-key
     pixamp --version | --help
 
 Shows on the monitor whose description contains the configured text (default
-`XENEON EDGE`), read from ~/.config/pixamp/config.toml. `auth soloist-key`
-reads the Spotify Soloist API key hidden from a terminal or from stdin and
-passes it to Soloist's setup-api-key command.
+`XENEON EDGE`), read from ~/.config/pixamp/config.toml. Spotify setup runs on
+the Canvas by touch the first time; no terminal command is needed.
 ";
 
 fn main() {
@@ -36,7 +34,6 @@ fn main() {
 fn run() -> i32 {
     let mut monitor: Option<String> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut auth_soloist_key = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -56,11 +53,6 @@ fn run() -> i32 {
                 Some(value) => config_path = Some(PathBuf::from(value)),
                 None => return usage_error("--config needs a value"),
             },
-            "auth" => match args.next() {
-                Some(value) if value == "soloist-key" => auth_soloist_key = true,
-                Some(value) => return usage_error(&format!("unknown auth command `{value}`")),
-                None => return usage_error("auth needs a subcommand"),
-            },
             other if other.starts_with("--monitor=") => {
                 monitor = Some(other["--monitor=".len()..].to_string())
             }
@@ -69,23 +61,6 @@ fn run() -> i32 {
             }
             other => return usage_error(&format!("unknown argument `{other}`")),
         }
-    }
-
-    if auth_soloist_key {
-        return match auth_soloist_key_command(config_path.unwrap_or_else(config::default_path)) {
-            Ok(()) => {
-                println!(
-                    "Spotify Soloist API key set. Dashboard: {} Downloads: {}",
-                    soloist::DASHBOARD_URL,
-                    soloist::DOWNLOADS_URL
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!("pixamp: {e}");
-                1
-            }
-        };
     }
 
     if look::requested() {
@@ -118,14 +93,6 @@ fn run() -> i32 {
 fn usage_error(message: &str) -> i32 {
     eprintln!("pixamp: {message}\n\n{USAGE}");
     2
-}
-
-fn auth_soloist_key_command(config_path: PathBuf) -> Result<(), String> {
-    let config = Config::load(&config_path)?;
-    let binary = soloist::resolve_soloist_for_config(&config)?.path;
-    let paths = soloist::SoloistPaths::from_config(&config);
-    let key = soloist::read_hidden_key()?;
-    soloist::setup_api_key(&binary, &paths, &key)
 }
 
 fn start(monitor: Option<String>, config_path: PathBuf) -> anyhow::Result<()> {

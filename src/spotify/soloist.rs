@@ -2,7 +2,7 @@
 //! setup, runtime-file discovery, and the blocking loopback WebSocket client.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, IsTerminal, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -788,8 +788,20 @@ pub fn stop_recorded_soloist(paths: &SoloistPaths) {
     let _ = fs::remove_file(paths.data_dir.join(WS_PORT_FILE));
 }
 
-/// Remove Pixamp-owned Soloist state/cache and Album Art cache after logout.
+/// Remember that the Soloist API Key step saved a key, so Setup skips that
+/// step until logout clears Soloist's data with it.
+pub fn mark_soloist_key_set(config: &crate::config::Config) -> Result<(), String> {
+    let path = config.soloist_key_path();
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    fs::write(&path, b"set\n").map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Remove Pixamp-owned Soloist state/cache, the saved-key marker and the
+/// Album Art cache after logout.
 pub fn clear_soloist_and_art_cache(config: &crate::config::Config) -> Result<(), String> {
+    let _ = fs::remove_file(config.soloist_key_path());
     for dir in [config.soloist_data_dir(), config.soloist_cache_dir()] {
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}
@@ -810,41 +822,9 @@ pub fn logout_storage(config: &crate::config::Config) -> Result<(), String> {
     clear_soloist_and_art_cache(config)
 }
 
-/// Prompt hidden on a TTY or read one line from stdin when piped. No echo/log.
-pub fn read_hidden_key() -> Result<String, String> {
-    let terminal = io::stdin().is_terminal();
-    if terminal {
-        let status = Command::new("stty")
-            .arg("-echo")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("disabling terminal echo: {e}"))?;
-        if !status.success() {
-            return Err("disabling terminal echo failed".to_owned());
-        }
-    }
-    let mut line = String::new();
-    let read_result = io::stdin().read_line(&mut line);
-    if terminal {
-        let _ = Command::new("stty")
-            .arg("echo")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    read_result.map_err(|e| format!("reading Spotify Soloist API key: {e}"))?;
-    let key = line.trim_end_matches(['\r', '\n']).to_owned();
-    if key.is_empty() {
-        return Err("Spotify Soloist API key is required".to_owned());
-    }
-    Ok(key)
-}
-
-/// Pipe the key on stdin to `soloist setup-api-key --data-dir`. The key is never
-/// written to config, Canvas, logs, or argv.
+/// Pipe the key on stdin to `soloist setup-api-key --data-dir`. Pixamp never
+/// writes the key to config or logs, never draws it unmasked on the Canvas,
+/// and never passes it in argv.
 pub fn setup_api_key(binary: &Path, paths: &SoloistPaths, key: &str) -> Result<(), String> {
     ensure_private_dir(&paths.data_dir)?;
     let mut child = Command::new(binary)
@@ -874,6 +854,8 @@ pub fn setup_api_key(binary: &Path, paths: &SoloistPaths, key: &str) -> Result<(
             .flush()
             .map_err(|e| format!("sending Spotify Soloist API key: {e}"))?;
     }
+    // Close stdin so Soloist also sees the end of its input.
+    drop(child.stdin.take());
     let status = child
         .wait()
         .map_err(|e| format!("waiting for Spotify Soloist key setup: {e}"))?;

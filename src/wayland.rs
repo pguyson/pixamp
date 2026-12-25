@@ -560,7 +560,7 @@ impl Ui {
         let hit = screen_layout.hit(gx, gy);
         match screen {
             Screen::Playback | Screen::Idle => hit.or_else(|| l.hit(gx, gy)),
-            Screen::Browse(_) | Screen::SignIn | Screen::Pairing => hit,
+            Screen::Browse(_) | Screen::SignIn | Screen::Pairing | Screen::Setup(_) => hit,
         }
     }
 
@@ -701,7 +701,9 @@ impl Ui {
             }
             if !matches!(
                 self.app.model.screen,
-                crate::model::Screen::SignIn | crate::model::Screen::Pairing
+                crate::model::Screen::SignIn
+                    | crate::model::Screen::Pairing
+                    | crate::model::Screen::Setup(_)
             ) && sl.items.iter().any(|rect| {
                 draw::screen_item_texts(&self.app.model)
                     .into_iter()

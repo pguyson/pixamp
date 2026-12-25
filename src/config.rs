@@ -33,7 +33,9 @@ pub struct Spotify {
     /// Whether this instance may be the Playback Owner on this host.
     pub playback: bool,
     pub bitrate: Bitrate,
-    /// This account's Spotify Developer Dashboard Personal-tier Client ID.
+    /// Spotify Developer Dashboard Personal-tier app's Client ID, overriding
+    /// the one entered on the Canvas. When set, Setup skips the Spotify App
+    /// and Client ID steps.
     pub client_id: Option<String>,
     /// Spotify Soloist executable; `None` searches `PATH` for `soloist`.
     pub soloist_bin: Option<String>,
@@ -133,6 +135,32 @@ impl Config {
 
     pub fn soloist_downloaded_path(&self) -> PathBuf {
         soloist_downloaded_path()
+    }
+
+    /// Whether `[spotify] client_id` pins the Client ID, hiding the Setup
+    /// steps that enter it.
+    pub fn client_id_pinned(&self) -> bool {
+        self.spotify
+            .client_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// The Client ID Pixamp signs in with: a non-empty `[spotify] client_id`,
+    /// else the one entered on the Canvas.
+    pub fn client_id(&self) -> Option<String> {
+        match self.spotify.client_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => Some(id.to_owned()),
+            _ => load_client_id(&client_id_path()),
+        }
+    }
+
+    pub fn client_id_path(&self) -> PathBuf {
+        client_id_path()
+    }
+
+    pub fn soloist_key_path(&self) -> PathBuf {
+        soloist_key_path()
     }
 
     /// Read the config. A missing file is the default; anything else wrong is
@@ -262,6 +290,46 @@ pub fn owner_lock_path() -> PathBuf {
     spotify_state_dir().join("owner.lock")
 }
 
+/// The Client ID entered on the Canvas: one line, not a secret. A non-empty
+/// `[spotify] client_id` overrides it.
+pub fn client_id_path() -> PathBuf {
+    spotify_state_dir().join("client-id")
+}
+
+/// The Client ID entered on the Canvas, or `None` when none is stored.
+pub fn load_client_id(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let id = text.trim();
+    is_client_id(id).then(|| id.to_owned())
+}
+
+/// Store the Client ID entered on the Canvas atomically, owner-only like the
+/// rest of the Spotify state directory.
+pub fn save_client_id(path: &Path, client_id: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create Client ID directory {}: {e}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure Client ID directory {}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{client_id}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot store {}: {e}", path.display()))
+}
+
+/// Whether `text` is a Spotify Client ID: exactly 32 hexadecimal characters.
+pub fn is_client_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Marker for a Soloist API key saved through Setup. Logout removes it with
+/// Soloist's data, so Setup asks for the key again.
+pub fn soloist_key_path() -> PathBuf {
+    spotify_state_dir().join("soloist-key")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +379,30 @@ mod tests {
         save_listening(&path, &listening).unwrap();
         assert_eq!(load_listening(&path), Some(listening));
         assert_eq!(load_listening(&dir.path().join("none.toml")), None);
+    }
+
+    #[test]
+    fn client_id_from_the_canvas_is_one_trimmed_line_and_32_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spotify").join("client-id");
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(load_client_id(&path), None);
+        save_client_id(&path, "not-a-client-id").unwrap();
+        assert_eq!(
+            load_client_id(&path),
+            None,
+            "a stored Client ID must be 32 hex characters"
+        );
+        save_client_id(&path, id).unwrap();
+        assert_eq!(load_client_id(&path), Some(id.into()));
+        let mut cfg = Config::default();
+        assert!(!cfg.client_id_pinned());
+        cfg.spotify.client_id = Some("  ".into());
+        assert!(!cfg.client_id_pinned());
+        cfg.spotify.client_id = Some(" pinned ".into());
+        assert!(cfg.client_id_pinned());
+        assert!(is_client_id("0123456789abcdef0123456789ABCDEF"));
+        assert!(!is_client_id("0123456789abcdef0123456789abcdeg"));
+        assert!(!is_client_id("0123456789abcdef0123456789abcde"));
     }
 }

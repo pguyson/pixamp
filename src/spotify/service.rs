@@ -4,9 +4,10 @@
 //! through channels; no tokio runtime is used.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,12 +24,17 @@ use super::soloist::{
 };
 use super::web::{ApiError, MusicKind, PlaylistDetail, SearchTags, WebClient, WebItem, WebPage};
 use crate::config::Config;
+use crate::model::SetupStep;
 use crate::mpris::{Command as TransportCommand, Event as PlayerEvent, Snapshot, Status, Track};
 
 pub const PAIRING_NOTICE: &str =
     "Spotify playback is unpaired; select Pixamp in Spotify and pair Pixamp's Spotify device";
 pub const OWNER_CONFLICT_NOTICE: &str = "Another Pixamp instance is the Playback Owner; this instance will not open a second Spotify Connect session";
 pub const STREAM_SPOTIFY_URL: &str = "https://open.spotify.com/";
+/// Where the Spotify App step sends the person to create their Spotify app.
+pub const CREATE_APP_URL: &str = "https://developer.spotify.com/dashboard/create";
+/// Most clipboard bytes PASTE reads.
+const CLIPBOARD_LIMIT: u64 = 64 * 1024;
 pub const QUEUE_UNAVAILABLE_NOTICE: &str =
     "Spotify Connect queue is unavailable until playback is paired";
 pub const PAIRING_CANCELLED_NOTICE: &str =
@@ -40,6 +46,24 @@ pub const PAIRING_FAILED_NOTICE: &str =
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     SignIn,
+    /// Leave the Sign In Screen while Spotify is awaited: give the attempt up.
+    CancelSignIn,
+    /// Store the Client ID the person entered, then move on to Sign In.
+    SaveClientId {
+        client_id: String,
+    },
+    /// Put the clipboard's text in a Setup Step's field.
+    Paste {
+        step: SetupStep,
+    },
+    /// Put `text` on the clipboard.
+    CopyText(String),
+    /// Save the Soloist API key the person entered, then start Pairing.
+    SaveSoloistKey {
+        key: String,
+    },
+    /// Leave the Soloist API Key step without a key.
+    SkipSoloistKey,
     Logout,
     Pair,
     CancelPair,
@@ -133,8 +157,19 @@ pub enum UiCommand {
 pub enum AccountUi {
     /// Signed-in Account; `playback_enabled` is `[spotify] playback`.
     SignedIn { playback_enabled: bool },
-    /// Account token absent/invalid; Canvas shows the Sign In Screen.
-    SignIn { notice: Option<String> },
+    /// Signed out with a Client ID known: the Sign In Screen, with the Client
+    /// ID it signs in with and whether the Canvas may change it.
+    SignIn {
+        notice: Option<String>,
+        client_id: String,
+        client_id_editable: bool,
+    },
+    /// A Setup Screen. Spotify App and Client ID come while signed out; the
+    /// Soloist API Key once signed in, before any Soloist process runs.
+    Setup {
+        step: SetupStep,
+        notice: Option<String>,
+    },
 }
 
 /// Browse/Library/queue pages delivered to the Canvas model.
@@ -190,6 +225,11 @@ pub enum BrowsePayload {
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Account(AccountUi),
+    /// The clipboard's text for a Setup Step's field.
+    Pasted {
+        step: SetupStep,
+        text: String,
+    },
     /// Persistent Canvas Notice on the current screen.
     Notice(String),
     /// Playback controller snapshot/position/vanished state for the Canvas/Music.
@@ -202,6 +242,8 @@ pub enum WorkerEvent {
         pair_allowed: bool,
     },
     Browse(BrowsePayload),
+    /// The Soloist API Key step saved a key; Pairing follows.
+    SoloistKeySaved,
     PairingStarted,
     PairingCancelled {
         notice: String,
@@ -299,6 +341,12 @@ struct PairState {
     join: Option<JoinHandle<()>>,
 }
 
+/// A browser sign-in attempt still awaited; raising `cancel` ends its wait.
+struct SignInAttempt {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug)]
 struct QueueRequest {
     page: usize,
@@ -364,9 +412,18 @@ struct Worker {
     ws_commands_tx: Option<Sender<WsCommand>>,
     retry_tx: Sender<RetrySignal>,
     retry_rx: Receiver<RetrySignal>,
-    auth_result_tx: Sender<Result<auth::AccountToken, String>>,
-    auth_result_rx: Receiver<Result<auth::AccountToken, String>>,
-    sign_in_pending: bool,
+    auth_result_tx: Sender<(u64, Result<auth::AccountToken, String>)>,
+    auth_result_rx: Receiver<(u64, Result<auth::AccountToken, String>)>,
+    /// The Client ID Pixamp signs in with: config's, else the Canvas's.
+    client_id: String,
+    /// The sign-in attempt awaited from the browser, if any.
+    sign_in: Option<SignInAttempt>,
+    next_sign_in_id: u64,
+    /// Whether a Soloist API key is stored in Soloist's data.
+    soloist_key_set: bool,
+    /// A sign-in just succeeded with a key stored: start Pairing as soon as
+    /// Soloist turns out unpaired, instead of offering PAIR.
+    pair_after_sign_in: bool,
     soloist_downloaded: bool,
     download_refresh_used: bool,
     pair_event_tx: Sender<PairEvent>,
@@ -393,16 +450,12 @@ impl Worker {
         events: Sender<WorkerEvent>,
         stop_rx: Receiver<()>,
     ) -> Self {
-        let client_id = config
-            .spotify
-            .client_id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_default();
+        let client_id = config.client_id().unwrap_or_default();
+        let soloist_key_set = config.soloist_key_path().is_file();
         let account_path = config.account_path();
         let account_status = auth::account_status(
             &account_path,
-            config.spotify.client_id.as_deref(),
+            (!client_id.is_empty()).then_some(client_id.as_str()),
             auth::now_unix(),
         );
         let token = match &account_status {
@@ -445,7 +498,11 @@ impl Worker {
             retry_rx,
             auth_result_tx,
             auth_result_rx,
-            sign_in_pending: false,
+            client_id,
+            sign_in: None,
+            next_sign_in_id: 0,
+            soloist_key_set,
+            pair_after_sign_in: false,
             soloist_downloaded: false,
             download_refresh_used: false,
             pair_event_tx,
@@ -479,20 +536,32 @@ impl Worker {
                 }
             }
             AccountStatus::Absent => {
-                let notice = if client_id.is_empty() {
-                    Some("Spotify Client ID is missing; set [spotify] client_id".into())
-                } else {
-                    None
-                };
-                worker.emit(WorkerEvent::Account(AccountUi::SignIn { notice }));
+                worker.emit(WorkerEvent::Account(worker.signed_out_ui(None)));
             }
             AccountStatus::Invalid(message) => {
-                worker.emit(WorkerEvent::Account(AccountUi::SignIn {
-                    notice: Some(message),
-                }));
+                // Without a Client ID there is nothing to sign in with yet.
+                let notice = (!worker.client_id.is_empty()).then_some(message);
+                worker.emit(WorkerEvent::Account(worker.signed_out_ui(notice)));
             }
         }
         worker
+    }
+
+    /// Signed out: Setup starts at the Spotify App step until a Client ID is
+    /// known, then shows the Sign In Screen carrying `notice`.
+    fn signed_out_ui(&self, notice: Option<String>) -> AccountUi {
+        if self.client_id.is_empty() {
+            AccountUi::Setup {
+                step: SetupStep::SpotifyApp,
+                notice: None,
+            }
+        } else {
+            AccountUi::SignIn {
+                notice,
+                client_id: self.client_id.clone(),
+                client_id_editable: !self.config.client_id_pinned(),
+            }
+        }
     }
 
     fn emit(&self, event: WorkerEvent) {
@@ -570,6 +639,7 @@ impl Worker {
     }
 
     fn emit_unavailable(&mut self, notice: String, expired_build: bool, pair_allowed: bool) {
+        self.pair_after_sign_in = false;
         self.withdraw_mpris();
         self.emit(WorkerEvent::Playback(PlayerEvent::Vanished));
         self.emit(WorkerEvent::PlaybackUnavailable {
@@ -907,9 +977,23 @@ impl Worker {
             self.queue_upcoming.clear();
             self.pending_queue_queries.clear();
             self.withdraw_mpris();
-            if self.account_signed_in && self.config.spotify.playback {
-                self.emit_unavailable(PAIRING_NOTICE.into(), false, !self.owner_conflict);
-            }
+            self.unpaired();
+        }
+    }
+
+    /// Soloist has no Spotify Connect session. Right after a sign-in with a
+    /// key stored, Setup starts Pairing by itself; otherwise the Idle Screen
+    /// offers PAIR.
+    fn unpaired(&mut self) {
+        if !self.account_signed_in || !self.config.spotify.playback {
+            return;
+        }
+        self.clear_session_state();
+        if self.pair_after_sign_in && !self.owner_conflict {
+            self.pair_after_sign_in = false;
+            self.handle_pair();
+        } else {
+            self.emit_unavailable(PAIRING_NOTICE.into(), false, !self.owner_conflict);
         }
     }
 
@@ -1113,9 +1197,7 @@ impl Worker {
         let _ = auth::clear_account(&self.config.account_path());
         self.web.clear_session();
         self.withdraw_mpris();
-        self.emit(WorkerEvent::Account(AccountUi::SignIn {
-            notice: Some(message),
-        }));
+        self.emit(WorkerEvent::Account(self.signed_out_ui(Some(message))));
     }
 
     fn handle_api_read_error(&mut self, error: ApiError) {
@@ -1129,9 +1211,9 @@ impl Worker {
         if self.account_signed_in {
             return true;
         }
-        self.emit(WorkerEvent::Account(AccountUi::SignIn {
-            notice: Some("Sign in to Spotify to browse".into()),
-        }));
+        self.emit(WorkerEvent::Account(
+            self.signed_out_ui(Some("Sign in to Spotify to browse".into())),
+        ));
         false
     }
 
@@ -1771,58 +1853,80 @@ impl Worker {
             self.emit_notice("Spotify account is already signed in".into());
             return;
         }
-        if self.sign_in_pending {
+        if self.sign_in.is_some() {
             self.emit_notice("Spotify sign-in is already in progress".into());
             return;
         }
-        let client_id = self
-            .config
-            .spotify
-            .client_id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_default();
-        if client_id.is_empty() {
-            self.emit(WorkerEvent::Account(AccountUi::SignIn {
-                notice: Some("Spotify Client ID is missing; set [spotify] client_id".into()),
-            }));
+        if self.client_id.is_empty() {
+            self.emit(WorkerEvent::Account(self.signed_out_ui(None)));
             return;
         }
-        self.sign_in_pending = true;
+        self.next_sign_in_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let attempt = SignInAttempt {
+            id: self.next_sign_in_id,
+            cancel: Arc::clone(&cancel),
+        };
+        let client_id = self.client_id.clone();
         let account_path = self.web.account_path().to_path_buf();
         let result_tx = self.auth_result_tx.clone();
+        let id = attempt.id;
         let spawned = thread::Builder::new()
             .name("pixamp-auth".into())
             .spawn(move || {
-                let result = auth::sign_in(&client_id, &account_path);
-                let _ = result_tx.send(result);
+                let _ = result_tx.send((id, auth::sign_in(&client_id, &account_path, &cancel)));
             });
-        if let Err(error) = spawned {
-            self.sign_in_pending = false;
-            self.emit(WorkerEvent::Account(AccountUi::SignIn {
-                notice: Some(format!("Spotify sign-in failed: {error}")),
-            }));
+        match spawned {
+            Ok(_) => self.sign_in = Some(attempt),
+            Err(error) => {
+                self.emit(WorkerEvent::Account(
+                    self.signed_out_ui(Some(format!("Spotify sign-in failed: {error}"))),
+                ));
+            }
         }
     }
 
-    fn handle_sign_in_result(&mut self, result: Result<auth::AccountToken, String>) {
-        self.sign_in_pending = false;
+    /// The person left the Sign In Screen: the attempt's callback wait ends
+    /// at once, and its result, should one still arrive, is ignored.
+    fn handle_cancel_sign_in(&mut self) {
+        if let Some(attempt) = self.sign_in.take() {
+            attempt.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_sign_in_result(&mut self, (id, result): (u64, Result<auth::AccountToken, String>)) {
+        if self.sign_in.as_ref().map(|attempt| attempt.id) != Some(id) {
+            return;
+        }
+        self.sign_in = None;
         match result {
             Ok(token) => {
                 self.web.set_account_token(token);
                 self.account_signed_in = true;
+                self.pair_after_sign_in = self.config.spotify.playback;
                 self.emit(WorkerEvent::Account(AccountUi::SignedIn {
                     playback_enabled: self.config.spotify.playback,
                 }));
                 if self.config.spotify.playback {
+                    if self.child.is_none() && !self.soloist_key_set {
+                        // Setup asks for the Soloist API Key before any Soloist
+                        // process runs, unless another instance owns playback.
+                        self.pair_after_sign_in = false;
+                        if self.acquire_owner().is_err() {
+                            if self.owner_conflict {
+                                self.emit_unavailable(OWNER_CONFLICT_NOTICE.into(), false, false);
+                            }
+                            return;
+                        }
+                        self.emit(WorkerEvent::Account(AccountUi::Setup {
+                            step: SetupStep::SoloistKey,
+                            notice: None,
+                        }));
+                        return;
+                    }
                     if self.child.is_some() {
                         if self.auth_state.as_ref().is_some_and(|auth| !auth.logged_in) {
-                            self.clear_session_state();
-                            self.emit_unavailable(
-                                PAIRING_NOTICE.into(),
-                                false,
-                                !self.owner_conflict,
-                            );
+                            self.unpaired();
                         } else {
                             let snapshot = self
                                 .snapshot_cache
@@ -1843,10 +1947,115 @@ impl Worker {
                 }
             }
             Err(message) => {
-                self.emit(WorkerEvent::Account(AccountUi::SignIn {
-                    notice: Some(format!("Spotify sign-in failed: {message}")),
-                }));
+                self.pair_after_sign_in = false;
+                self.emit(WorkerEvent::Account(self.signed_out_ui(Some(format!(
+                    "Spotify sign-in failed: {message}"
+                )))));
             }
+        }
+    }
+
+    /// NEXT on the Client ID step. A non-empty `[spotify] client_id` still
+    /// wins; Setup only shows this step while it is unset.
+    fn handle_save_client_id(&mut self, client_id: String) {
+        let client_id = client_id.trim().to_owned();
+        let failed = |notice: String| AccountUi::Setup {
+            step: SetupStep::ClientId,
+            notice: Some(notice),
+        };
+        if !crate::config::is_client_id(&client_id) {
+            self.emit(WorkerEvent::Account(failed(
+                "A Spotify Client ID is 32 hexadecimal characters; paste it again".into(),
+            )));
+            return;
+        }
+        if let Err(error) = crate::config::save_client_id(&self.config.client_id_path(), &client_id)
+        {
+            self.emit(WorkerEvent::Account(failed(format!(
+                "Cannot store the Client ID: {error}"
+            ))));
+            return;
+        }
+        self.web.set_client_id(client_id.clone());
+        self.client_id = client_id;
+        self.emit(WorkerEvent::Account(self.signed_out_ui(None)));
+    }
+
+    /// PASTE on a Setup Screen: the clipboard's text goes to that step's field.
+    fn handle_paste(&mut self, step: SetupStep) {
+        match clipboard_text(Path::new("wl-paste")) {
+            Ok(text) if text.trim().is_empty() => {
+                self.emit_notice("The clipboard holds no text to paste".into());
+            }
+            Ok(text) => self.emit(WorkerEvent::Pasted {
+                step,
+                text: text.trim().to_owned(),
+            }),
+            Err(error) => self.emit_notice(format!("Cannot paste: {error}")),
+        }
+    }
+
+    /// COPY on the Spotify App step: `text` goes on the clipboard.
+    fn handle_copy_text(&mut self, text: String) {
+        let copied = Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("starting wl-copy: {error}"))
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(text.as_bytes())
+                        .map_err(|error| format!("wl-copy: {error}"))?;
+                }
+                child.wait().map_err(|error| format!("wl-copy: {error}"))
+            });
+        match copied {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.emit_notice(format!("Cannot copy (wl-copy: {status})")),
+            Err(error) => self.emit_notice(format!("Cannot copy: {error}")),
+        }
+    }
+
+    /// NEXT on the Soloist API Key step: pipe the key to Soloist, remember it,
+    /// and start Pairing.
+    fn handle_save_soloist_key(&mut self, key: String) {
+        let key = key.trim().to_owned();
+        if key.is_empty() {
+            self.soloist_key_step_failed("The Spotify Soloist API key is required".into());
+            return;
+        }
+        let binary = match self.resolve_soloist_download() {
+            Ok(binary) => binary,
+            Err(error) => return self.soloist_key_step_failed(error),
+        };
+        let paths = SoloistPaths::from_config(&self.config);
+        if let Err(error) = soloist::setup_api_key(&binary, &paths, &key) {
+            return self.soloist_key_step_failed(error);
+        }
+        if let Err(error) = soloist::mark_soloist_key_set(&self.config) {
+            return self.soloist_key_step_failed(error);
+        }
+        self.soloist_key_set = true;
+        self.emit(WorkerEvent::SoloistKeySaved);
+        self.handle_pair();
+    }
+
+    /// The Soloist API Key step keeps its text and shows `notice` in its header.
+    fn soloist_key_step_failed(&mut self, notice: String) {
+        self.emit(WorkerEvent::Account(AccountUi::Setup {
+            step: SetupStep::SoloistKey,
+            notice: Some(notice),
+        }));
+    }
+
+    /// SKIP on the Soloist API Key step. Without a key Soloist cannot play:
+    /// start it once so the Idle Screen says so, beside PAIR and SOLOIST KEY.
+    fn handle_skip_soloist_key(&mut self) {
+        self.pair_after_sign_in = false;
+        if self.child.is_none() && self.pair_state.is_none() {
+            self.start_supervisor();
         }
     }
 
@@ -1863,15 +2072,15 @@ impl Worker {
         let _ = auth::logout(self.web.account_path());
         self.web.clear_session();
         self.withdraw_mpris();
+        self.pair_after_sign_in = false;
         match soloist::clear_soloist_and_art_cache(&self.config) {
-            Ok(()) => {}
+            Ok(()) => self.soloist_key_set = false,
             Err(error) => self.emit_notice(format!("Spotify logout cleanup failed: {error}")),
         }
-        self.emit(WorkerEvent::Account(AccountUi::SignIn {
-            notice: Some(
-                "Logged out. Set up the Spotify Soloist API key with `pixamp auth soloist-key` and pair Pixamp again after signing in.".into(),
-            ),
-        }));
+        // The Client ID entered on the Canvas outlives logout.
+        self.emit(WorkerEvent::Account(self.signed_out_ui(Some(
+            "Logged out. Pair Pixamp again after signing in.".into(),
+        ))));
     }
 
     fn handle_open_url(&mut self, url: String) {
@@ -2193,6 +2402,12 @@ impl Worker {
     fn dispatch_ui(&mut self, command: UiCommand) {
         match command {
             UiCommand::SignIn => self.handle_sign_in(),
+            UiCommand::CancelSignIn => self.handle_cancel_sign_in(),
+            UiCommand::SaveClientId { client_id } => self.handle_save_client_id(client_id),
+            UiCommand::Paste { step } => self.handle_paste(step),
+            UiCommand::CopyText(text) => self.handle_copy_text(text),
+            UiCommand::SaveSoloistKey { key } => self.handle_save_soloist_key(key),
+            UiCommand::SkipSoloistKey => self.handle_skip_soloist_key(),
             UiCommand::Logout => self.handle_logout(),
             UiCommand::Pair => self.handle_pair(),
             UiCommand::CancelPair => self.handle_cancel_pair(),
@@ -2270,7 +2485,7 @@ impl Worker {
             Ws(WsInbound),
             Pair(PairEvent),
             Retry,
-            Auth(Result<auth::AccountToken, String>),
+            Auth((u64, Result<auth::AccountToken, String>)),
             Skip,
         }
         loop {
@@ -2321,6 +2536,7 @@ impl Worker {
     }
 
     fn cleanup(&mut self) {
+        self.handle_cancel_sign_in();
         if let Some(mut pair) = self.pair_state.take() {
             let _ = pair.cancel_tx.send(());
             if let Some(join) = pair.join.take() {
@@ -2492,6 +2708,50 @@ pub fn spotify_installed() -> bool {
     spotify_installed_in(std::env::var_os("PATH").as_deref())
 }
 
+/// The clipboard's text through `paste` (`wl-paste`): the first `text/*` type
+/// it offers, at most `CLIPBOARD_LIMIT` bytes. `wl-paste --no-newline` keeps
+/// interior newlines, so the caller trims.
+fn clipboard_text(paste: &Path) -> Result<String, String> {
+    let types = clipboard_output(paste, ["--list"])?;
+    let offered = String::from_utf8_lossy(&types);
+    let mime = offered
+        .lines()
+        .map(str::trim)
+        .find(|kind| kind.starts_with("text/"))
+        .ok_or_else(|| "the clipboard holds no text".to_owned())?
+        .to_owned();
+    let bytes = clipboard_output(paste, ["--no-newline", "--type", &mime])?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Run `paste` with `args` and collect its stdout, stopping at
+/// `CLIPBOARD_LIMIT` bytes.
+fn clipboard_output<const N: usize>(paste: &Path, args: [&str; N]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(paste)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("starting {}: {error}", paste.display()))?;
+    let mut bytes = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(CLIPBOARD_LIMIT)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("reading {}: {error}", paste.display()))?;
+    }
+    // A selection longer than the limit is cut short, so its exit status
+    // after the kill does not matter.
+    let truncated = bytes.len() as u64 >= CLIPBOARD_LIMIT;
+    let _ = child.kill();
+    match child.wait() {
+        Ok(status) if status.success() || truncated => Ok(bytes),
+        Ok(status) => Err(format!("{} exited with {status}", paste.display())),
+        Err(error) => Err(format!("waiting for {}: {error}", paste.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2643,6 +2903,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The next Account event, skipping whatever else the worker emits first.
+    fn recv_account(events_rx: &Receiver<WorkerEvent>) -> AccountUi {
+        match recv_event(events_rx, |event| matches!(event, WorkerEvent::Account(_))) {
+            WorkerEvent::Account(ui) => ui,
+            _ => unreachable!("recv_event returns only matching events"),
+        }
+    }
+
+    fn recv_event(
+        events_rx: &Receiver<WorkerEvent>,
+        wanted: impl Fn(&WorkerEvent) -> bool,
+    ) -> WorkerEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match events_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) if wanted(&event) => return event,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        panic!("expected worker event did not arrive");
+    }
+
+    fn spawn_worker(config: Config) -> (Sender<UiCommand>, Receiver<WorkerEvent>, SpotifyHandle) {
+        let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
+        let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        let handle =
+            spawn(config, commands_tx, commands_rx, ui_rx, events_tx).expect("worker thread");
+        (ui_tx, events_rx, handle)
+    }
+
+    #[test]
+    fn setup_starts_at_spotify_app_and_stores_a_canvas_client_id() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_dir("setup-client-id");
+        let (old_state, old_cache) = set_temp_env(&root.join("state"), &root.join("cache"));
+        let (ui_tx, events_rx, handle) = spawn_worker(Config::default());
+        assert_eq!(
+            recv_account(&events_rx),
+            AccountUi::Setup {
+                step: SetupStep::SpotifyApp,
+                notice: None
+            }
+        );
+        let id = "0123456789abcdef0123456789abcdef";
+        ui_tx
+            .send(UiCommand::SaveClientId {
+                client_id: "too-short".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            recv_account(&events_rx),
+            AccountUi::Setup {
+                step: SetupStep::ClientId,
+                notice: Some(
+                    "A Spotify Client ID is 32 hexadecimal characters; paste it again".into()
+                )
+            }
+        );
+        ui_tx
+            .send(UiCommand::SaveClientId {
+                client_id: format!("  {id}\n"),
+            })
+            .unwrap();
+        assert_eq!(
+            recv_account(&events_rx),
+            AccountUi::SignIn {
+                notice: None,
+                client_id: id.into(),
+                client_id_editable: true
+            }
+        );
+        assert_eq!(Config::default().client_id().as_deref(), Some(id));
+        let pinned = Config {
+            spotify: crate::config::Spotify {
+                client_id: Some("pinned".into()),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(pinned.client_id().as_deref(), Some("pinned"));
+        drop(ui_tx);
+        drop(handle);
+        restore_env(old_state, old_cache);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn soloist_key_step_pipes_the_key_starts_pairing_and_logout_forgets_it() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = temp_dir("setup-soloist-key");
+        let (old_state, old_cache) = set_temp_env(&root.join("state"), &root.join("cache"));
+        let spotify_dir = crate::config::spotify_state_dir();
+        std::fs::create_dir_all(&spotify_dir).unwrap();
+        write_account(&spotify_dir, "cid");
+        // A Soloist stand-in: record the key from stdin, pair until killed,
+        // and refuse to run as a daemon.
+        let received = root.join("key-received");
+        let script = fake_soloist_script(
+            &root,
+            &format!(
+                "case \"$1\" in setup-api-key) IFS= read -r key; printf '%s\\n' \"$key\" > '{}';;\n--pair) sleep 30;;\n*) exit 1;;\nesac",
+                received.display()
+            ),
+        );
+        let mut config = Config::default();
+        config.spotify.client_id = Some("cid".into());
+        config.spotify.soloist_bin = Some(script.display().to_string());
+        let (ui_tx, events_rx, handle) = spawn_worker(config);
+        assert_eq!(
+            recv_account(&events_rx),
+            AccountUi::SignedIn {
+                playback_enabled: true
+            }
+        );
+        recv_event(&events_rx, |event| {
+            matches!(
+                event,
+                WorkerEvent::PlaybackUnavailable {
+                    pair_allowed: true,
+                    ..
+                }
+            )
+        });
+        assert!(!crate::config::soloist_key_path().exists());
+        ui_tx
+            .send(UiCommand::SaveSoloistKey {
+                key: " soloist-key-123 ".into(),
+            })
+            .unwrap();
+        recv_event(&events_rx, |event| {
+            matches!(event, WorkerEvent::SoloistKeySaved)
+        });
+        assert_eq!(
+            std::fs::read_to_string(&received).unwrap(),
+            "soloist-key-123\n"
+        );
+        assert!(crate::config::soloist_key_path().exists());
+        recv_event(&events_rx, |event| {
+            matches!(event, WorkerEvent::PairingStarted)
+        });
+        ui_tx.send(UiCommand::Logout).unwrap();
+        assert_eq!(
+            recv_account(&events_rx),
+            AccountUi::SignIn {
+                notice: Some("Logged out. Pair Pixamp again after signing in.".into()),
+                client_id: "cid".into(),
+                client_id_editable: false,
+            }
+        );
+        assert!(!crate::config::soloist_key_path().exists());
+        assert!(!crate::config::soloist_data_dir().exists());
+        drop(ui_tx);
+        drop(handle);
+        restore_env(old_state, old_cache);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clipboard_text_takes_the_first_text_type() {
+        let root = temp_dir("clipboard");
+        let paste = fake_soloist_script(
+            &root,
+            "case \"$1\" in --list) printf 'image/png\\ntext/plain;charset=utf-8\\n';; *) printf '  pasted value\\n\\n';; esac",
+        );
+        assert_eq!(clipboard_text(&paste), Ok("  pasted value\n\n".to_owned()));
+        let image_root = temp_dir("clipboard-image");
+        let image_only = fake_soloist_script(&image_root, "printf 'image/png\\n'");
+        assert!(clipboard_text(&image_only).unwrap_err().contains("no text"));
+        assert!(
+            clipboard_text(Path::new("/nonexistent/wl-paste"))
+                .unwrap_err()
+                .contains("starting")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&image_root);
+    }
+
     fn temp_dir(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "pixamp-service-{label}-{}-{}",
@@ -2766,7 +3209,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             match events_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(WorkerEvent::Account(AccountUi::SignIn { notice })) => {
+                Ok(WorkerEvent::Account(AccountUi::SignIn { notice, .. })) => {
                     sign_in = Some(notice);
                     break;
                 }
