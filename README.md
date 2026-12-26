@@ -78,7 +78,19 @@ The first start walks through Setup on the Canvas, by touch:
    `https://developer.spotify.com/dashboard/soloist` and paste it. SKIP keeps
    Browse, Library and Search working without playback.
 5. **Pairing**: on a Spotify app on the same network, select Pixamp's Spotify
-   app and pair Pixamp.
+   app and pair Pixamp. The Spotify app reaches the Spotify Device over HTTP
+   on Soloist's port, which is random on every start, so a firewall on the
+   Pixamp host must pass inbound TCP from the LAN. Discovery alone is not
+   enough: mDNS passes most default firewall rules while the connection to the
+   device is dropped, and the device never appears. With ufw:
+
+   ```sh
+   sudo ufw allow in on <interface> proto tcp from <LAN subnet> to any port 32768:60999
+   ```
+
+   `32768:60999` is Linux's default ephemeral port range, where Soloist's port
+   falls. Dropped connections show in the kernel log as `[UFW BLOCK]` lines
+   with `DPT=` set to Soloist's port.
 
 Setup asks only for what is missing. The Client ID lives in
 `~/.local/state/pixamp/spotify/` beside the account token and outlives logout;
