@@ -41,8 +41,9 @@ bin/install        # ~/.local/bin/pixamp, launcher entry and icon
 ```
 
 Needs a Wayland compositor with `xdg_shell`, `wp_viewporter` and (for
-fractional scales) `wp_fractional_scale_v1`, PipeWire, Rust 1.100 or newer, and
-Spotify Soloist for Spotify playback. No udev rules or compositor config.
+fractional scales) `wp_fractional_scale_v1`, PipeWire, `wl-clipboard` for
+Setup's PASTE and COPY (part of Omarchy), Rust 1.100 or newer, and Spotify
+Soloist for Spotify playback. No udev rules or compositor config.
 
 To start it with your session:
 
@@ -60,22 +61,33 @@ account. Pixamp uses `[spotify] soloist_bin` or `soloist` on `PATH` when present
 otherwise, with `[spotify] auto_download = true` (the default), it downloads the
 official Soloist archive for the host operating system and architecture from
 Spotify's CDN into Pixamp's owner-only state directory. Pixamp never bundles or
-redistributes Soloist archives or binaries. Create a Personal-tier Spotify
-Developer app for your own use, add the
-loopback redirect URI `http://127.0.0.1:<port>/pixamp/callback`, and put its
-Client ID in `[spotify] client_id`. No client secret is needed.
+redistributes Soloist archives or binaries.
 
-```sh
-pixamp auth soloist-key   # hidden prompt or stdin pipe; stores the key in Soloist
-```
+The first start walks through Setup on the Canvas, by touch:
 
-Start Pixamp, sign in through your browser, then pair Pixamp's Spotify Device
-when Pixamp prompts you to pair: select Pixamp's Spotify app in Spotify and pair
-the device. Signing in to your Account and pairing the Spotify Device are
-separate. After logout, set up the Soloist API key and pair Pixamp again on
-the next sign-in.
+1. **Spotify App**: open the Spotify Developer Dashboard, create a
+   Personal-tier app for your own use, register the redirect URI Pixamp shows
+   (`http://127.0.0.1:8000/pixamp/callback`; with PKCE, Spotify accepts any
+   port on a loopback address) and copy the app's Client ID. No client secret
+   is needed.
+2. **Client ID**: paste the Client ID. PASTE reads the clipboard through
+   `wl-paste` and COPY URI writes it through `wl-copy`; the touch keyboard
+   types as well.
+3. **Sign In**: Spotify opens in your browser.
+4. **Soloist API Key**: with a Premium account, generate a key at
+   `https://developer.spotify.com/dashboard/soloist` and paste it. SKIP keeps
+   Browse, Library and Search working without playback.
+5. **Pairing**: on a Spotify app on the same network, select Pixamp's Spotify
+   app and pair Pixamp.
 
-Dashboard and Soloist downloads:
+Setup asks only for what is missing. The Client ID lives in
+`~/.local/state/pixamp/spotify/` beside the account token and outlives logout;
+a non-empty `[spotify] client_id` overrides it and skips the first two steps.
+Signing in to your Account and pairing the Spotify Device are separate, and
+logout clears the Soloist API key with Soloist's data, so Setup runs again from
+Sign In at the next sign-in.
+
+Soloist dashboard and downloads:
 `https://developer.spotify.com/dashboard/soloist` and
 `https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates`.
 
@@ -99,7 +111,7 @@ monitor = "XENEON EDGE"          # output description substring for the fullscre
 [spotify]
 playback = true                  # false keeps Pixamp on the Idle Screen
 bitrate = "high"                 # high or normal
-client_id = "your-client-id"     # Personal-tier Spotify Developer app Client ID
+# client_id = "your-client-id"  # optional: overrides the Client ID entered on the Canvas
 # soloist_bin = "soloist"        # optional override; otherwise PATH then downloaded Soloist
 auto_download = true            # download official Soloist if configured/PATH binary is absent
 
@@ -116,11 +128,13 @@ zones = ["Asia/Bangkok"]         # extra clocks, IANA names
 dim_minutes = 5                  # paused and untouched, the Canvas dims
 ```
 
-State lives in `~/.local/state/pixamp/` (Listening Time per monitor and
-owner-only Spotify credentials/device identity) and `~/.cache/pixamp/art/`
-(bounded album-art cache). Soloist's Pixamp-owned data and cache live under
-`~/.local/state/pixamp/soloist/` and `~/.cache/pixamp/soloist/`. Logout clears
-Pixamp's Spotify credentials, Web API in-memory caches and Album Art cache.
+State lives in `~/.local/state/pixamp/` (Listening Time per monitor, the Client
+ID entered on the Canvas, and owner-only Spotify credentials/device identity)
+and `~/.cache/pixamp/art/` (bounded album-art cache). Soloist's Pixamp-owned
+data and cache live under `~/.local/state/pixamp/soloist/` and
+`~/.cache/pixamp/soloist/`. Logout clears Pixamp's Spotify credentials,
+Soloist's data and cache with the Soloist API key in it, Web API in-memory
+caches and Album Art cache.
 
 ## Behaviour worth knowing
 
@@ -131,8 +145,9 @@ Pixamp's Spotify credentials, Web API in-memory caches and Album Art cache.
   playback is unavailable.
 - If playback is unavailable (not paired, Soloist exit/bind failure, expired
   build, owner conflict), a signed-in Account still keeps Browse/Library/Search
-  through the Web API; the Canvas shows an Idle Screen Notice and pairing or
-  re-authentication touch actions. Soloist exit 10 shows the downloads link.
+  through the Web API; the Canvas shows an Idle Screen Notice with PAIR and
+  API KEY touch actions. API KEY opens the Soloist API Key step to replace
+  the key. Soloist exit 10 shows the downloads link.
 - Only one Playback Owner runs Soloist on a host. Other Pixamp instances on
   `[spotify] playback = false` stay on the Idle Screen without a second Connect
   session.

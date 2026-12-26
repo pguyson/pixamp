@@ -81,6 +81,12 @@ impl WebClient {
         &self.account_path
     }
 
+    /// Sign in and refresh with `client_id` from now on: the one just
+    /// entered on the Canvas.
+    pub fn set_client_id(&mut self, client_id: String) {
+        self.client_id = client_id;
+    }
+
     pub fn token_present(&self) -> bool {
         self.token.is_some()
     }

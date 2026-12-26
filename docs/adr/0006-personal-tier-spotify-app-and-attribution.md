@@ -5,7 +5,7 @@ date: 2026-12-24
 
 # Spotify Web API uses a per-user Personal-tier app and follows attribution policy
 
-Pixamp's Web API access uses a per-user Spotify Developer Dashboard Personal-tier app: each Account supplies its own Client ID in `[spotify] client_id`, signs in through OAuth PKCE with a loopback callback at `http://127.0.0.1:<port>/pixamp/callback` and no client secret, and requests only the seven music/library/playlist scopes it uses. Pixamp is personal and non-commercial, omits Business-tier endpoints and deployments, accepts Spotify Policy III.6's ambiguity for its synchronized visualizer pending legal review, and follows Spotify attribution rules for metadata, artwork, logo and link-back.
+Pixamp's Web API access uses a per-user Spotify Developer Dashboard Personal-tier app: each Account supplies its own Client ID through Setup, kept in state with `[spotify] client_id` as a hand-set override (ADR-0008), signs in through OAuth PKCE with a loopback callback at `http://127.0.0.1:<port>/pixamp/callback` and no client secret, and requests only the seven music/library/playlist scopes it uses. Pixamp is personal and non-commercial, omits Business-tier endpoints and deployments, accepts Spotify Policy III.6's ambiguity for its synchronized visualizer pending legal review, and follows Spotify attribution rules for metadata, artwork, logo and link-back.
 
 ## Considered options
 
