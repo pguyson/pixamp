@@ -132,6 +132,9 @@ fn start(monitor: Option<String>, config_path: PathBuf) -> anyhow::Result<()> {
         .map_or(0.0, |l| l.seconds);
     let mut model = Model::new(palette, listening_seconds, Instant::now());
     model.dim_after = Duration::from_secs(config.idle.dim_minutes.max(1) * 60);
+    if let Some(media) = config::load_media(&state_path) {
+        model.media = media;
+    }
 
     let (app_events, app_rx) = unbounded();
     let (wake_tx, wake_rx) = std::os::unix::net::UnixStream::pair()?;

@@ -6,7 +6,7 @@
 //! monitor, the scale factor is simply how many times bigger the monitor is.
 
 use crate::canvas::Rect;
-use crate::model::{BrowseTab, BrowseView, Screen, SetupStep};
+use crate::model::{BrowseTab, BrowseView, MediaFormat, Screen, SetupStep};
 use crate::spotify::branding::exclusion_zone;
 use crate::spotify::web::MusicKind;
 
@@ -33,13 +33,15 @@ pub struct Circle {
 /// Something a touch or click can act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    // Playback transport and HP Bar.
+    // Playback transport, HP Bar, and media deck format switcher.
     Prev,
     Play,
     Next,
     Shuffle,
     Repeat,
     Hp,
+    MediaFormat(MediaFormat),
+    MediaCycle,
     // Account/Sign In, attribution and screen navigation.
     SignIn,
     Logout,
@@ -102,12 +104,24 @@ pub enum Hit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub wide: bool,
+    pub narrow: bool,
     /// Physical pixels per Fat Pixel.
     pub scale: i32,
     pub grid_w: i32,
     pub grid_h: i32,
     /// Design grid units per Fat Pixel, one over the scale factor from design.
     pub factor: f32,
+
+    /// Unified 16-bit RPG Top HUD banner frame.
+    pub hud: Rect,
+    /// Left (or top, in Narrow) Hero RPG card framing media, track info, HP and Transport.
+    pub left_card: Rect,
+    /// Dedicated Spotify Attribution tray frame.
+    pub attr_card: Rect,
+    /// The 4 tactile media format selector buttons (`VNL`, `TAPE`, `LD`, `CD`).
+    pub media_buttons: [Rect; 4],
+    /// Logout touch button inside the top HUD bar.
+    pub hud_logout: Rect,
 
     pub record: Circle,
     /// Text boxes. The album box doubles as the notice line.
@@ -129,13 +143,13 @@ pub struct Layout {
     pub clock: Rect,
     pub date: Rect,
     pub zones: Rect,
-    /// Status strip text box in the footer strip.
+    /// Status strip text box in the HUD (or above attribution in Narrow).
     pub status: Rect,
     /// Dedicated official Spotify logo slot (70x19 Canvas pixels: full logo).
     pub logo: Rect,
     /// Spotify link-back touch button adjacent to the logo slot.
     pub link_back: Rect,
-    /// Playback Canvas Search/Library/Queue touch tabs in the header strip.
+    /// Playback Canvas Search/Library/Queue touch tabs in the HUD bar.
     pub playback_tabs: [Rect; 3],
 
     pub title_px: u32,
@@ -146,6 +160,46 @@ pub struct Layout {
     /// One icon pixel is this many Fat Pixels.
     pub icon_scale: i32,
     pub aux_icon_scale: i32,
+}
+
+/// Lay out the official Spotify logo and link-back button inside `tray`,
+/// guaranteeing at least the official exclusion zone clear on all four sides.
+fn attribution_tray_rects(tray: Rect, link_pref: i32) -> (Rect, Rect) {
+    const FULL_W: i32 = 70;
+    const FULL_H: i32 = 19;
+    const ICON: i32 = 21;
+    let full_zone = exclusion_zone(FULL_H as u32) as i32; // 10
+    let icon_zone = exclusion_zone(ICON as u32) as i32; // 11
+    let pad_x = full_zone.max(10);
+    let usable_w = (tray.w - 2 * pad_x).max(1);
+    if usable_w >= FULL_W + full_zone + 64 && tray.h >= FULL_H {
+        let logo_x = tray.x + pad_x;
+        let logo_y = tray.y + (tray.h - FULL_H) / 2;
+        let logo = Rect::new(logo_x, logo_y, FULL_W, FULL_H);
+        let max_link = (tray.right() - pad_x - (logo.right() + full_zone + 2)).max(1);
+        let link_w = link_pref.min(max_link).max(1);
+        let link_h = (tray.h - 10).clamp(18, 32).min(tray.h);
+        let link_y = tray.y + (tray.h - link_h) / 2;
+        let link_back = Rect::new(tray.right() - pad_x - link_w, link_y, link_w, link_h);
+        (logo, link_back)
+    } else {
+        let logo_x = tray.x + icon_zone.min(tray.w / 6);
+        let logo_y = tray.y + (tray.h - ICON) / 2;
+        let logo = Rect::new(logo_x, logo_y, ICON, ICON);
+        let max_link = (tray.right() - 4 - (logo.right() + icon_zone + 1)).max(1);
+        let link_w = link_pref.min(max_link).max(1);
+        let link_h = (tray.h - 8).clamp(16, 28).min(tray.h);
+        let link_y = tray.y + (tray.h - link_h) / 2;
+        let link_back = Rect::new(tray.right() - 4 - link_w, link_y, link_w, link_h);
+        (logo, link_back)
+    }
+}
+
+/// Four equal-width media format buttons (`VNL`, `TAPE`, `LD`, `CD`) across `x..x+w`.
+fn media_picker_rects(x: i32, y: i32, w: i32, h: i32, gap: i32) -> [Rect; 4] {
+    let gap = gap.max(1);
+    let bw = ((w - 3 * gap) / 4).max(1);
+    std::array::from_fn(|i| Rect::new(x + i as i32 * (bw + gap), y, bw, h.max(1)))
 }
 
 impl Layout {
@@ -168,89 +222,492 @@ impl Layout {
         }
     }
 
-    /// One column, for a window the user shaped tall or narrow.
+    /// Variant B (`ARCADE`) Narrow Layout: compact RPG HUD banner, stacked
+    /// media/track/transport hero card, mirror-reflection visualizer, vitals
+    /// strip, and clean Spotify attribution tray.
     fn narrow(gw: i32, gh: i32, scale: i32) -> Layout {
-        // The column's design height is about 950 units with the Record at its
-        // largest, so the height budget caps the scale on short windows.
-        let f = (gw as f32 / 480.0).min(gh as f32 / 970.0).clamp(0.2, 4.0);
+        let f = (gw as f32 / 480.0).min(gh as f32 / 860.0).clamp(0.22, 4.0);
         let s = |v: i32| (v as f32 * f).round() as i32;
-        let m = s(16);
-        let w = gw - 2 * m;
-        let header_h = m.max(16);
-        // Reserve the rows below first, then give the Record what is left, so
-        // the column always ends inside the window and below the footer logo
-        // exclusion zone. These are the same individually rounded offsets
-        // walked below; grouping them before rounding drifts on compact grids.
-        let bottom = s(20) + s(24) + s(64) + s(12);
-        let vh = s(96);
-        let transport_h = s(64) + s(16);
-        let below = s(44)
-            + s(32)
-            + s(26)
-            + s(32)
-            + s(24)
-            + s(16)
-            + s(24)
-            + transport_h
-            + vh
-            + s(12)
-            + s(64)
-            + bottom;
-        // Reserve footer strip space for the logo slot and link-back button;
-        // content boxes stay clear of the footer logo exclusion zone.
-        let footer_h = 28;
-        let header_h = header_h.max(m);
-        let available_record = gh - m - footer_h - header_h - s(24) - below;
-        let r = (w as f32 * 0.42)
-            .min((available_record / 2) as f32)
-            .max(s(40) as f32)
-            .round() as i32;
-        let cx = gw / 2;
-        let mut y = r + header_h;
-        let record = Circle { cx, cy: y, r };
-        y += r + s(24);
-        let title = Rect::new(m, y, w, s(40));
-        y += s(44);
-        let artist = Rect::new(m, y, w, s(28));
-        y += s(32);
-        let album = Rect::new(m, y, w, s(22));
-        y += s(26);
-        let hp = Rect::new(m, y, w, s(28));
-        y += s(32);
-        let time_left = Rect::new(m, y, w / 2 - s(8), s(20));
-        let time_right = Rect::new(m + w / 2, y, w / 2 - s(8), s(20));
-        y += s(24);
-        let xp = Rect::new(m, y, w, s(12));
-        y += s(16);
-        let level_left = Rect::new(m, y, w / 2 - s(8), s(20));
-        let level_right = Rect::new(m + w / 2, y, w / 2 - s(8), s(20));
-        y += s(24);
-        let t = s(64);
-        let g = s(24);
-        let total = 3 * t + 2 * g;
-        let x0 = (gw - total) / 2;
-        let prev = Rect::new(x0, y, t, t);
-        let play = Rect::new(x0 + t + g, y, t, t);
-        let next = Rect::new(x0 + 2 * (t + g), y, t, t);
-        let aux = s(48);
-        let ay = y + (t - aux) / 2;
-        let shuffle = Rect::new(m.max(x0 - aux - g), ay, aux, aux);
-        let repeat = Rect::new((x0 + total + g).min(gw - m - aux), ay, aux, aux);
-        y += t + s(16);
-        let viz = Rect::new(m, y, w, vh);
-        y += vh + s(12);
-        let clock = Rect::new(m, y, w, s(60));
-        y += s(64);
-        let date = Rect::new(m, y, w / 2, s(20));
-        let zones = Rect::new(m + w / 2, y, w / 2, s(20));
-        let (status, logo, link_back) = footer_rects(m, w, gh, 120, 136);
-        let playback_tabs = playback_tabs(gw, header_h, header_h);
+        let pad = s(10).max(4);
+        let gap = s(8).max(3);
+        let w = (gw - 2 * pad).max(10);
+
+        // Top compact RPG HUD bar.
+        let hud_h = s(40).max(18);
+        let hud = Rect::new(pad, pad, w, hud_h);
+        let hud_in_y = hud.y + (hud_h - s(24).clamp(12, hud_h - 2)) / 2;
+        let hud_btn_h = s(24).clamp(12, (hud_h - 4).max(1));
+        let nav_gap = s(4).max(2);
+        let nav_btn_w = ((w * 46 / 100 - 3 * nav_gap) / 4).max(16);
+        let nav_total = 4 * nav_btn_w + 3 * nav_gap;
+        let nav_x0 = hud.right() - s(6).max(3) - nav_total;
+        let playback_tabs = [
+            Rect::new(nav_x0, hud_in_y, nav_btn_w, hud_btn_h),
+            Rect::new(nav_x0 + nav_btn_w + nav_gap, hud_in_y, nav_btn_w, hud_btn_h),
+            Rect::new(
+                nav_x0 + 2 * (nav_btn_w + nav_gap),
+                hud_in_y,
+                nav_btn_w,
+                hud_btn_h,
+            ),
+        ];
+        let hud_logout = Rect::new(
+            nav_x0 + 3 * (nav_btn_w + nav_gap),
+            hud_in_y,
+            nav_btn_w,
+            hud_btn_h,
+        );
+
+        let left_avail = (nav_x0 - hud.x - s(10).max(4)).max(12);
+        let lv_w = (left_avail * 34 / 100).max(16);
+        let xp_w = (left_avail * 36 / 100).max(14);
+        let rem_w = (left_avail - lv_w - xp_w - 6).max(10);
+        let level_left = Rect::new(hud.x + s(6).max(2), hud_in_y, lv_w, hud_btn_h);
+        let xp_h = s(12).clamp(6, hud_btn_h);
+        let xp = Rect::new(
+            level_left.right() + 3,
+            hud.y + (hud_h - xp_h) / 2,
+            xp_w,
+            xp_h,
+        );
+        let level_right = Rect::new(xp.right() + 3, hud_in_y, rem_w, hud_btn_h);
+
+        // Bottom attribution tray, sized so the official logo + exclusion zone
+        // never touch anything above it or exit the Canvas.
+        let attr_h = s(44).max(40).min((gh / 4).max(26));
+        let attr_card = Rect::new(pad, gh - pad - attr_h, w, attr_h);
+        let (logo, link_back) = attribution_tray_rects(attr_card, s(144).max(96));
+        let logo_zone = if logo.w >= 70 {
+            exclusion_zone(19) as i32
+        } else {
+            exclusion_zone(21) as i32
+        };
+        let safe_bottom = (logo.y - logo_zone - 2).min(attr_card.y - gap);
+
+        // Info/Clock/Status row just above attribution tray.
+        let meta_h = s(18).max(10);
+        let meta_y = (safe_bottom - meta_h).max(hud.bottom() + 4);
+        let clock_w = (w * 12 / 100).max(24);
+        let date_w = (w * 18 / 100).max(24);
+        let zones_w = (w * 24 / 100).max(24);
+        let status_w = (w - clock_w - date_w - zones_w - 9).max(24);
+        let clock = Rect::new(pad, meta_y, clock_w, meta_h);
+        let date = Rect::new(clock.right() + 3, meta_y, date_w, meta_h);
+        let zones = Rect::new(date.right() + 3, meta_y, zones_w, meta_h);
+        let status = Rect::new(zones.right() + 3, meta_y, status_w, meta_h);
+
+        // Visualizer sits between the top hero card and the meta strip.
+        let body_top = hud.bottom() + gap;
+        let body_avail = (meta_y - gap - body_top).max(40);
+        let viz_h = (body_avail * 30 / 100).clamp(24, s(230).max(24));
+        let viz = Rect::new(pad, meta_y - gap - viz_h, w, viz_h);
+
+        // Hero card occupies the rest of the column above the visualizer.
+        let card_h = (viz.y - gap - body_top).max(40);
+        let left_card = Rect::new(pad, body_top, w, card_h);
+        let in_x = left_card.x + s(14).max(6);
+        let in_w = (left_card.w - 2 * s(14).max(6)).max(20);
+
+        // Reserve rows inside left_card from the bottom up, giving the media
+        // bay whatever vertical room remains.
+        let tr_h = s(52).clamp(18, (card_h / 5).max(18));
+        let time_h = s(16).max(8);
+        let hp_h = s(22).clamp(10, 26);
+        let album_h = s(18).max(8);
+        let artist_h = s(22).max(10);
+        let title_h = s(30).max(12);
+        let picker_h = s(22).clamp(12, 26);
+        let row_gap = s(5).max(2);
+
+        let tr_y = left_card.bottom() - s(10).max(4) - tr_h;
+        let time_y = tr_y - row_gap - time_h;
+        let hp_y = time_y - row_gap - hp_h;
+        let album_y = hp_y - row_gap - album_h;
+        let artist_y = album_y - 2 - artist_h;
+        let title_y = artist_y - 2 - title_h;
+        let picker_y = title_y - row_gap - picker_h;
+
+        let media_top = left_card.y + s(10).max(4);
+        let media_h = (picker_y - row_gap - media_top).max(24);
+        let rec_r = ((media_h / 2) - 2).min(in_w * 40 / 100).max(10);
+        let record = Circle {
+            cx: left_card.x + left_card.w / 2,
+            cy: media_top + media_h / 2,
+            r: rec_r,
+        };
+
+        let picker_w = in_w.min(s(252).max(120));
+        let picker_x = left_card.x + (left_card.w - picker_w) / 2;
+        let media_buttons = media_picker_rects(picker_x, picker_y, picker_w, picker_h, s(4).max(2));
+
+        let title = Rect::new(in_x, title_y, in_w, title_h);
+        let artist = Rect::new(in_x, artist_y, in_w, artist_h);
+        let album = Rect::new(in_x, album_y, in_w, album_h);
+
+        let hp_lead = s(44).clamp(18, in_w / 4);
+        let hp = Rect::new(in_x + hp_lead, hp_y, (in_w - hp_lead).max(20), hp_h);
+        let time_left = Rect::new(hp.x, time_y, (hp.w / 2 - 2).max(10), time_h);
+        let time_right = Rect::new(hp.x + hp.w / 2 + 2, time_y, (hp.w / 2 - 2).max(10), time_h);
+
+        let play_w = (in_w * 24 / 100).clamp(24, s(84).max(24));
+        let step_w = (in_w * 17 / 100).clamp(18, s(62).max(18));
+        let aux_w = (in_w * 13 / 100).clamp(16, s(46).max(16));
+        let t_gap = ((in_w - play_w - 2 * step_w - 2 * aux_w) / 4).max(3);
+        let t_total = play_w + 2 * step_w + 2 * aux_w + 4 * t_gap;
+        let tx0 = in_x + (in_w - t_total) / 2;
+        let aux_h = (tr_h * 80 / 100).max(14);
+        let aux_y = tr_y + (tr_h - aux_h) / 2;
+        let shuffle = Rect::new(tx0, aux_y, aux_w, aux_h);
+        let prev = Rect::new(shuffle.right() + t_gap, tr_y, step_w, tr_h);
+        let play = Rect::new(prev.right() + t_gap, tr_y, play_w, tr_h);
+        let next = Rect::new(play.right() + t_gap, tr_y, step_w, tr_h);
+        let repeat = Rect::new(next.right() + t_gap, aux_y, aux_w, aux_h);
+
         Layout {
             wide: false,
+            narrow: true,
             scale,
             grid_w: gw,
             grid_h: gh,
             factor: f,
+            hud,
+            left_card,
+            attr_card,
+            media_buttons,
+            hud_logout,
+            record,
+            title,
+            artist,
+            album,
+            hp,
+            time_left,
+            time_right,
+            xp,
+            level_left,
+            level_right,
+            prev,
+            play,
+            next,
+            shuffle,
+            repeat,
+            viz,
+            clock,
+            date,
+            zones,
+            status,
+            logo,
+            link_back,
+            playback_tabs,
+            title_px: px(22, f),
+            artist_px: px(16, f),
+            album_px: px(13, f),
+            small_px: px(12, f),
+            clock_px: px(15, f),
+            icon_scale: (tr_h.min(step_w) * 3 / 5 / 16).max(1),
+            aux_icon_scale: (aux_h.min(aux_w) * 3 / 5 / 16).max(1),
+        }
+    }
+
+    /// Variant B (`ARCADE`) Wide Layout (32:9, design 1280×360):
+    /// Unified RPG top HUD banner frees the entire stage into two bold hero
+    /// halves — media deck + RPG track/HP/transport left, full-height mirror
+    /// spectrum + dedicated Spotify attribution tray right.
+    fn wide(gw: i32, gh: i32, scale: i32) -> Layout {
+        let f = gh as f32 / 360.0;
+        let s = |v: i32| (v as f32 * f).round() as i32;
+        let pad = s(10);
+        let gap = s(12);
+
+        // 1. Unified RPG Top HUD Banner
+        let hud_h = s(44);
+        let hud = Rect::new(pad, pad, gw - 2 * pad, hud_h);
+        let btn_h = s(28);
+        let btn_y = hud.y + (hud_h - btn_h) / 2;
+        let btn_w = s(78);
+        let btn_gap = s(6);
+        let nav_total = 4 * btn_w + 3 * btn_gap;
+        let nav_x0 = hud.right() - s(10) - nav_total;
+        let playback_tabs = [
+            Rect::new(nav_x0, btn_y, btn_w, btn_h),
+            Rect::new(nav_x0 + btn_w + btn_gap, btn_y, btn_w, btn_h),
+            Rect::new(nav_x0 + 2 * (btn_w + btn_gap), btn_y, btn_w, btn_h),
+        ];
+        let hud_logout = Rect::new(nav_x0 + 3 * (btn_w + btn_gap), btn_y, btn_w, btn_h);
+
+        // Left side of HUD: Star LV + XP gauge + remaining mins + system vitals
+        let level_left = Rect::new(hud.x + s(10), btn_y, s(80), btn_h);
+        let xp_h = s(14);
+        let xp = Rect::new(
+            level_left.right() + s(4),
+            hud.y + (hud_h - xp_h) / 2,
+            s(124),
+            xp_h,
+        );
+        let level_right = Rect::new(xp.right() + s(6), btn_y, s(42), btn_h);
+
+        // Right-of-center inside HUD: Clock, Date, Zones cleanly left of SEARCH
+        let zones_w = s(138);
+        let date_w = s(92);
+        let clock_w = s(60);
+        let zones = Rect::new(nav_x0 - s(10) - zones_w, btn_y, zones_w, btn_h);
+        let date = Rect::new(zones.x - s(6) - date_w, btn_y, date_w, btn_h);
+        let clock = Rect::new(date.x - s(6) - clock_w, btn_y, clock_w, btn_h);
+
+        let status_x = level_right.right() + s(10);
+        let status_w = (clock.x - s(8) - status_x).max(20);
+        let status = Rect::new(status_x, btn_y, status_w, btn_h);
+
+        // 2. Two Balanced Hero Halves
+        let stage_y = hud.bottom() + s(10);
+        let stage_h = gh - stage_y - pad;
+        let left_w = ((gw - 2 * pad - gap) * 54 / 100).max(s(500));
+        let left_card = Rect::new(pad, stage_y, left_w, stage_h);
+
+        let right_x = left_card.right() + gap;
+        let right_w = (gw - right_x - pad).max(s(260));
+
+        // Left Hero Card: Media Deck + Format Picker on left; Track/HP/Transport on right
+        let rec_r = s(102);
+        let record = Circle {
+            cx: left_card.x + s(134),
+            cy: stage_y + s(122),
+            r: rec_r,
+        };
+        let media_buttons = media_picker_rects(
+            left_card.x + s(20),
+            left_card.bottom() - s(36),
+            s(228),
+            s(24),
+            s(4),
+        );
+
+        let tx = left_card.x + s(266);
+        let tw = (left_card.right() - tx - s(16)).max(s(160));
+        let title = Rect::new(tx, stage_y + s(18), tw, s(36));
+        let artist = Rect::new(tx, stage_y + s(56), tw, s(26));
+        let album = Rect::new(tx, stage_y + s(84), tw, s(20));
+
+        let hp_lead = s(48);
+        let hp = Rect::new(
+            tx + hp_lead,
+            stage_y + s(116),
+            (tw - hp_lead).max(40),
+            s(24),
+        );
+        let half_hp = (hp.w - s(8)) / 2;
+        let time_left = Rect::new(hp.x, hp.bottom() + s(4), half_hp, s(18));
+        let time_right = Rect::new(hp.x + half_hp + s(8), hp.bottom() + s(4), half_hp, s(18));
+
+        let tr_h = s(56);
+        let tr_y = left_card.bottom() - s(76);
+        let play_w = s(84).min(tw * 24 / 100);
+        let step_w = s(62).min(tw * 17 / 100);
+        let aux_w = s(46).min(tw * 13 / 100);
+        let t_gap = ((tw - play_w - 2 * step_w - 2 * aux_w) / 4).max(s(6));
+        let t_total = play_w + 2 * step_w + 2 * aux_w + 4 * t_gap;
+        let tx0 = tx + (tw - t_total) / 2;
+        let aux_h = s(46);
+        let aux_y = tr_y + (tr_h - aux_h) / 2;
+        let shuffle = Rect::new(tx0, aux_y, aux_w, aux_h);
+        let prev = Rect::new(shuffle.right() + t_gap, tr_y, step_w, tr_h);
+        let play = Rect::new(prev.right() + t_gap, tr_y, play_w, tr_h);
+        let next = Rect::new(play.right() + t_gap, tr_y, step_w, tr_h);
+        let repeat = Rect::new(next.right() + t_gap, aux_y, aux_w, aux_h);
+
+        // Right Hero: Full-height Mirror Spectrum + Dedicated Attribution Tray
+        let attr_h = s(46).max(42);
+        let attr_card = Rect::new(right_x, gh - pad - attr_h, right_w, attr_h);
+        let (logo, link_back) = attribution_tray_rects(attr_card, s(152));
+        let logo_zone = if logo.w >= 70 {
+            exclusion_zone(19) as i32
+        } else {
+            exclusion_zone(21) as i32
+        };
+        let viz_bottom = (attr_card.y - s(8)).min(logo.y - logo_zone - 2);
+        let viz = Rect::new(right_x, stage_y, right_w, (viz_bottom - stage_y).max(20));
+
+        Layout {
+            wide: true,
+            narrow: false,
+            scale,
+            grid_w: gw,
+            grid_h: gh,
+            factor: f,
+            hud,
+            left_card,
+            attr_card,
+            media_buttons,
+            hud_logout,
+            record,
+            title,
+            artist,
+            album,
+            hp,
+            time_left,
+            time_right,
+            xp,
+            level_left,
+            level_right,
+            prev,
+            play,
+            next,
+            shuffle,
+            repeat,
+            viz,
+            clock,
+            date,
+            zones,
+            status,
+            logo,
+            link_back,
+            playback_tabs,
+            title_px: px(26, f),
+            artist_px: px(18, f),
+            album_px: px(14, f),
+            small_px: px(13, f),
+            clock_px: px(15, f),
+            icon_scale: (tr_h * 3 / 5 / 16).max(1),
+            aux_icon_scale: (aux_h * 3 / 5 / 16).max(1),
+        }
+    }
+
+    /// Variant B (`ARCADE`) Standard Layout (16:9 / 16:10, design 1280×720):
+    /// RPG Command Center — Top HUD banner, two balanced hero halves (media +
+    /// track/HP/transport left, full-height mirror spectrum right), and a
+    /// spacious full-width Spotify attribution tray along the bottom.
+    fn standard(gw: i32, gh: i32, scale: i32) -> Layout {
+        let f = (gh as f32 / 720.0).min(gw as f32 / 1180.0).clamp(0.4, 4.0);
+        let s = |v: i32| (v as f32 * f).round() as i32;
+        let pad = s(12);
+        let gap = s(12);
+
+        // 1. Top RPG HUD Banner
+        let hud_h = s(48).max(34);
+        let hud = Rect::new(pad, pad, gw - 2 * pad, hud_h);
+        let btn_h = s(30).clamp(20, hud_h - 8);
+        let btn_y = hud.y + (hud_h - btn_h) / 2;
+        let btn_w = s(82).max(52);
+        let btn_gap = s(6).max(3);
+        let nav_total = 4 * btn_w + 3 * btn_gap;
+        let nav_x0 = hud.right() - s(10) - nav_total;
+        let playback_tabs = [
+            Rect::new(nav_x0, btn_y, btn_w, btn_h),
+            Rect::new(nav_x0 + btn_w + btn_gap, btn_y, btn_w, btn_h),
+            Rect::new(nav_x0 + 2 * (btn_w + btn_gap), btn_y, btn_w, btn_h),
+        ];
+        let hud_logout = Rect::new(nav_x0 + 3 * (btn_w + btn_gap), btn_y, btn_w, btn_h);
+
+        let level_left = Rect::new(hud.x + s(12), btn_y, s(78), btn_h);
+        let xp_h = s(15).max(10);
+        let xp = Rect::new(
+            level_left.right() + s(4),
+            hud.y + (hud_h - xp_h) / 2,
+            s(106),
+            xp_h,
+        );
+        let level_right = Rect::new(xp.right() + s(6), btn_y, s(38), btn_h);
+
+        let zones_w = s(132);
+        let date_w = s(86);
+        let clock_w = s(56);
+        let zones = Rect::new(nav_x0 - s(10) - zones_w, btn_y, zones_w, btn_h);
+        let date = Rect::new(zones.x - s(6) - date_w, btn_y, date_w, btn_h);
+        let clock = Rect::new(date.x - s(6) - clock_w, btn_y, clock_w, btn_h);
+
+        let status_x = level_right.right() + s(10);
+        let status_w = (clock.x - s(8) - status_x).max(20);
+        let status = Rect::new(status_x, btn_y, status_w, btn_h);
+
+        // 2. Full-Width Bottom Spotify Attribution Tray
+        let attr_h = s(54).max(42);
+        let attr_card = Rect::new(pad, gh - pad - attr_h, gw - 2 * pad, attr_h);
+        let (logo, link_back) = attribution_tray_rects(attr_card, s(168));
+        let logo_zone = if logo.w >= 70 {
+            exclusion_zone(19) as i32
+        } else {
+            exclusion_zone(21) as i32
+        };
+
+        // 3. Two Balanced Hero Halves
+        let body_y = hud.bottom() + gap;
+        let body_bottom = (attr_card.y - gap).min(logo.y - logo_zone - 2);
+        let body_h = (body_bottom - body_y).max(120);
+        let left_w = ((gw - 2 * pad - gap) * 49 / 100).max(s(360));
+        let left_card = Rect::new(pad, body_y, left_w, body_h);
+        let right_x = left_card.right() + gap;
+        let right_w = (gw - right_x - pad).max(s(240));
+
+        // Left Hero Card internals (bottom-up reservation so nothing ever collides)
+        let in_x = left_card.x + s(24);
+        let in_w = (left_card.w - 2 * s(24)).max(120);
+        let tr_h = s(64).clamp(36, body_h / 6);
+        let time_h = s(20).max(12);
+        let hp_h = s(24).max(14);
+        let album_h = s(22).max(12);
+        let artist_h = s(26).max(14);
+        let title_h = s(36).max(18);
+        let picker_h = s(26).max(18);
+        let rg = s(8).max(4);
+
+        let tr_y = left_card.bottom() - s(18) - tr_h;
+        let time_y = tr_y - s(14) - time_h;
+        let hp_y = time_y - s(4) - hp_h;
+        let album_y = hp_y - s(12) - album_h;
+        let artist_y = album_y - s(2) - artist_h;
+        let title_y = artist_y - s(4) - title_h;
+        let picker_y = title_y - rg - picker_h;
+
+        let media_top = left_card.y + s(16);
+        let media_h = (picker_y - rg - media_top).max(60);
+        let rec_r = ((media_h / 2) - s(4)).min(in_w * 34 / 100).max(24);
+        let record = Circle {
+            cx: left_card.x + left_card.w / 2,
+            cy: media_top + media_h / 2,
+            r: rec_r,
+        };
+
+        let picker_w = s(268).min(in_w);
+        let picker_x = left_card.x + (left_card.w - picker_w) / 2;
+        let media_buttons = media_picker_rects(picker_x, picker_y, picker_w, picker_h, s(6).max(3));
+
+        let title = Rect::new(in_x, title_y, in_w, title_h);
+        let artist = Rect::new(in_x, artist_y, in_w, artist_h);
+        let album = Rect::new(in_x, album_y, in_w, album_h);
+
+        let hp_lead = s(50);
+        let hp = Rect::new(in_x + hp_lead, hp_y, (in_w - hp_lead).max(60), hp_h);
+        let half_hp = (hp.w - s(8)) / 2;
+        let time_left = Rect::new(hp.x, time_y, half_hp, time_h);
+        let time_right = Rect::new(hp.x + half_hp + s(8), time_y, half_hp, time_h);
+
+        let play_w = s(96).min(in_w * 23 / 100);
+        let step_w = s(70).min(in_w * 17 / 100);
+        let aux_w = s(52).min(in_w * 13 / 100);
+        let t_gap = ((in_w - play_w - 2 * step_w - 2 * aux_w) / 4).max(s(8));
+        let t_total = play_w + 2 * step_w + 2 * aux_w + 4 * t_gap;
+        let tx0 = in_x + (in_w - t_total) / 2;
+        let aux_h = s(50).min(tr_h * 82 / 100);
+        let aux_y = tr_y + (tr_h - aux_h) / 2;
+        let shuffle = Rect::new(tx0, aux_y, aux_w, aux_h);
+        let prev = Rect::new(shuffle.right() + t_gap, tr_y, step_w, tr_h);
+        let play = Rect::new(prev.right() + t_gap, tr_y, play_w, tr_h);
+        let next = Rect::new(play.right() + t_gap, tr_y, step_w, tr_h);
+        let repeat = Rect::new(next.right() + t_gap, aux_y, aux_w, aux_h);
+
+        let viz = Rect::new(right_x, body_y, right_w, body_h);
+
+        Layout {
+            wide: false,
+            narrow: false,
+            scale,
+            grid_w: gw,
+            grid_h: gh,
+            factor: f,
+            hud,
+            left_card,
+            attr_card,
+            media_buttons,
+            hud_logout,
             record,
             title,
             artist,
@@ -275,140 +732,12 @@ impl Layout {
             link_back,
             playback_tabs,
             title_px: px(28, f),
-            artist_px: px(24, f),
-            album_px: px(20, f),
-            small_px: px(16, f),
-            clock_px: px(56, f),
-            icon_scale: (t * 3 / 4 / 16).max(1),
-            aux_icon_scale: (aux * 3 / 4 / 16).max(1),
-        }
-    }
-
-    fn wide(gw: i32, gh: i32, scale: i32) -> Layout {
-        let f = gh as f32 / 360.0;
-        let s = |v: i32| (v as f32 * f).round() as i32;
-        let m = s(16);
-        let left_w = s(368);
-        let right_w = s(368);
-        let gap = s(16);
-        let lx = m;
-        let cx = lx + left_w + gap;
-        let rx = gw - m - right_w;
-        let cw = (rx - gap - cx).max(s(200));
-        let half = cw / 2;
-
-        let t = s(64);
-        let g = s(32);
-        let total = 3 * t + 2 * g;
-        let x0 = cx + (cw - total) / 2;
-        let aux = s(48);
-        let aux_y = gh - m - s(8) - aux;
-
-        Layout {
-            wide: true,
-            scale,
-            grid_w: gw,
-            grid_h: gh,
-            factor: f,
-            record: Circle {
-                cx: lx + left_w / 2,
-                cy: gh / 2,
-                r: s(160),
-            },
-            title: Rect::new(cx + s(16), s(36), cw - s(32), s(40)),
-            artist: Rect::new(cx + s(16), s(84), cw - s(32), s(28)),
-            album: Rect::new(cx + s(16), s(116), cw - s(32), s(22)),
-            hp: Rect::new(cx + s(16), s(152), cw - s(32), s(28)),
-            time_left: Rect::new(cx + s(16), s(188), half - s(16), s(20)),
-            time_right: Rect::new(cx + half, s(188), half - s(16), s(20)),
-            xp: Rect::new(cx + s(16), s(216), cw - s(32), s(12)),
-            level_left: Rect::new(cx + s(16), s(232), half - s(16), s(20)),
-            level_right: Rect::new(cx + half, s(232), half - s(16), s(20)),
-            prev: Rect::new(x0, gh - m - t, t, t),
-            play: Rect::new(x0 + t + g, gh - m - t, t, t),
-            next: Rect::new(x0 + 2 * (t + g), gh - m - t, t, t),
-            shuffle: Rect::new(cx + s(32), aux_y, aux, aux),
-            repeat: Rect::new(rx - gap - s(32) - aux, aux_y, aux, aux),
-            viz: Rect::new(rx, m, right_w, s(216)),
-            clock: Rect::new(rx, s(236), right_w, s(60)),
-            date: Rect::new(rx, s(300), right_w / 2, s(20)),
-            zones: Rect::new(rx + right_w / 2, s(300), right_w / 2, s(20)),
-            status: footer_rects(rx, right_w, gh, 120, 136).0,
-            logo: footer_rects(rx, right_w, gh, 120, 136).1,
-            link_back: footer_rects(rx, right_w, gh, 120, 136).2,
-            playback_tabs: playback_tabs(gw, m, m),
-            title_px: px(28, f),
-            artist_px: px(24, f),
-            album_px: px(20, f),
-            small_px: px(16, f),
-            clock_px: px(56, f),
-            icon_scale: (t * 3 / 4 / 16).max(1),
-            aux_icon_scale: (aux * 3 / 4 / 16).max(1),
-        }
-    }
-
-    fn standard(gw: i32, gh: i32, scale: i32) -> Layout {
-        let f = gh as f32 / 720.0;
-        let s = |v: i32| (v as f32 * f).round() as i32;
-        let m = s(16);
-        let left_w = s(608);
-        let gap = s(16);
-        let lx = m;
-        let rx = lx + left_w + gap;
-        let rw = gw - rx - m;
-        let info_x = lx + s(392);
-        let info_w = lx + left_w - info_x - s(16);
-        let half = left_w / 2;
-
-        let t = s(96);
-        let aux = s(64);
-        let g = s(32);
-        let total = 2 * aux + 3 * t + 4 * g;
-        let x0 = (gw - total) / 2;
-        let footer_h = 24;
-        let ty = gh - m - t - footer_h;
-        let ay = gh - m - s(16) - aux;
-
-        Layout {
-            wide: false,
-            scale,
-            grid_w: gw,
-            grid_h: gh,
-            factor: f,
-            record: Circle {
-                cx: lx + s(200),
-                cy: s(200),
-                r: s(160),
-            },
-            title: Rect::new(info_x, s(76), info_w, s(40)),
-            artist: Rect::new(info_x, s(124), info_w, s(28)),
-            album: Rect::new(info_x, s(156), info_w, s(22)),
-            hp: Rect::new(lx, s(400), left_w, s(28)),
-            time_left: Rect::new(lx, s(436), half - s(16), s(20)),
-            time_right: Rect::new(lx + half, s(436), half - s(16), s(20)),
-            xp: Rect::new(lx, s(464), left_w, s(12)),
-            level_left: Rect::new(lx, s(484), half - s(16), s(20)),
-            level_right: Rect::new(lx + half, s(484), half - s(16), s(20)),
-            prev: Rect::new(x0 + aux + g, ty, t, t),
-            play: Rect::new(x0 + aux + g + t + g, ty, t, t),
-            next: Rect::new(x0 + aux + g + 2 * (t + g), ty, t, t),
-            shuffle: Rect::new(x0, ay, aux, aux),
-            repeat: Rect::new(x0 + aux + g + 3 * (t + g), ay, aux, aux),
-            viz: Rect::new(rx, m, rw, s(384)),
-            clock: Rect::new(rx, s(416), rw, s(60)),
-            date: Rect::new(rx, s(480), rw / 2, s(20)),
-            zones: Rect::new(rx + rw / 2, s(480), rw / 2, s(20)),
-            status: footer_rects(rx, rw, gh, 120, 136).0,
-            logo: footer_rects(rx, rw, gh, 120, 136).1,
-            link_back: footer_rects(rx, rw, gh, 120, 136).2,
-            playback_tabs: playback_tabs(gw, m, m),
-            title_px: px(28, f),
-            artist_px: px(24, f),
-            album_px: px(20, f),
-            small_px: px(16, f),
-            clock_px: px(56, f),
-            icon_scale: (t * 3 / 4 / 16).max(1),
-            aux_icon_scale: (aux * 3 / 4 / 16).max(1),
+            artist_px: px(18, f),
+            album_px: px(15, f),
+            small_px: px(14, f),
+            clock_px: px(16, f),
+            icon_scale: (tr_h * 3 / 5 / 16).max(1),
+            aux_icon_scale: (aux_h * 3 / 5 / 16).max(1),
         }
     }
 }
@@ -418,6 +747,7 @@ impl Layout {
 /// room permits the full official logo; it falls back to a 21x21 icon slot when
 /// the strip is too narrow. Adjacent supporting boxes retain at least the
 /// exclusion zone (half the rendered icon height).
+#[cfg(test)]
 fn footer_rects(
     x0: i32,
     area_w: i32,
@@ -450,19 +780,6 @@ fn footer_rects(
         let link_back = Rect::new(logo.x + ICON + icon_gap, gh - 24, link_w, 24);
         (status, logo, link_back)
     }
-}
-
-/// Playback Canvas header tabs for opening Browse Search/Library/Queue.
-fn playback_tabs(gw: i32, m: i32, header_h: i32) -> [Rect; 3] {
-    let gap = 4.min(m / 4);
-    let available = (gw - 2 * m - 2 * gap).max(3);
-    let width = available / 3;
-    let x0 = m;
-    [
-        Rect::new(x0, 0, width, header_h),
-        Rect::new(x0 + width + gap, 0, width, header_h),
-        Rect::new(x0 + 2 * (width + gap), 0, width, header_h),
-    ]
 }
 
 /// Screen-specific touch geometry for Sign In, Browse lists/details, pairing,
@@ -716,59 +1033,24 @@ impl ScreenLayout {
             screen_layout.logo = layout.logo;
             screen_layout.link_back = layout.link_back;
             screen_layout.playback_tabs = layout.playback_tabs;
-            let status = layout.status;
-            let footer_y = layout.grid_h - 24;
+            screen_layout.logout = layout.hud_logout;
             if matches!(screen, Screen::Idle) {
-                // Split the Status strip before the logo slot. Keep the usual
-                // 40 px Logout and 4 px gaps when room permits; pack smaller
-                // buttons inside narrow strips so every box stays disjoint.
-                let strip = status.w.max(1);
-                let (gap, logout_w, pair_w, dash_w, logout_x) = if strip >= 50 {
-                    let logout_w = 40.min(strip);
-                    let left_w = strip - logout_w - 4;
-                    (
-                        4,
-                        logout_w,
-                        (left_w - 4) / 2,
-                        left_w - ((left_w - 4) / 2) - 4,
-                        status.x + strip - logout_w,
-                    )
-                } else if strip >= 6 {
-                    let gap = 1;
-                    let logout_w = strip.saturating_sub(2 + 2 * gap).clamp(1, 40);
-                    let left_w = strip.saturating_sub(logout_w + gap);
-                    (
-                        gap,
-                        logout_w,
-                        (left_w - gap) / 2,
-                        left_w - ((left_w - gap) / 2) - gap,
-                        status.x + strip - logout_w,
-                    )
-                } else {
-                    let gap = 0;
-                    let logout_w = strip.saturating_sub(2).clamp(1, 40);
-                    let left_w = strip.saturating_sub(logout_w);
-                    (
-                        gap,
-                        logout_w,
-                        (left_w - gap) / 2,
-                        left_w - ((left_w - gap) / 2) - gap,
-                        status.x + strip - logout_w,
-                    )
-                };
-                screen_layout.logout = Rect::new(logout_x, footer_y, logout_w, 24);
-                if strip >= 3 {
-                    screen_layout.pair = Rect::new(status.x, footer_y, pair_w.max(1), 24);
-                    screen_layout.soloist_key =
-                        Rect::new(status.x + pair_w.max(1) + gap, footer_y, dash_w.max(1), 24);
-                } else {
-                    screen_layout.pair = Rect::new(0, 0, 0, 0);
-                    screen_layout.soloist_key = Rect::new(0, 0, 0, 0);
-                }
-            } else {
-                let logout_w = 40.min(status.w);
-                screen_layout.logout =
-                    Rect::new(status.x + status.w - logout_w, footer_y, logout_w, 24);
+                // Spacious PAIR and API KEY touch buttons occupy the transport
+                // row on the Idle Screen, cleanly clear of the Spotify logo.
+                let left_x = layout.shuffle.x;
+                let right_x = layout.repeat.right();
+                let row_w = (right_x - left_x).max(20);
+                let gap = (8.0 * layout.factor).round().max(4.0) as i32;
+                let btn_w = ((row_w - gap) / 2).max(1);
+                let btn_h = layout.play.h.clamp(22, 48);
+                let btn_y = layout.play.y + (layout.play.h - btn_h) / 2;
+                screen_layout.pair = Rect::new(left_x, btn_y, btn_w, btn_h);
+                screen_layout.soloist_key = Rect::new(
+                    left_x + btn_w + gap,
+                    btn_y,
+                    (row_w - btn_w - gap).max(1),
+                    btn_h,
+                );
             }
         } else {
             let margin = (gw.min(gh) / 30).max(8);
@@ -1267,6 +1549,12 @@ impl Layout {
     /// What a point in Fat Pixels touches on the playback Canvas.
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         let at = |r: Rect| r.contains(x, y);
+        let media_box = Rect::new(
+            self.record.cx - self.record.r,
+            self.record.cy - self.record.r,
+            2 * self.record.r,
+            2 * self.record.r,
+        );
         if at(self.prev) {
             Some(Hit::Prev)
         } else if at(self.play) {
@@ -1279,6 +1567,12 @@ impl Layout {
             Some(Hit::Repeat)
         } else if at(self.hp) {
             Some(Hit::Hp)
+        } else if let Some((fmt, _)) = MediaFormat::ALL
+            .into_iter()
+            .zip(self.media_buttons)
+            .find(|(_, rect)| rect.contains(x, y))
+        {
+            Some(Hit::MediaFormat(fmt))
         } else if self.link_back.contains(x, y) {
             Some(Hit::LinkBack)
         } else if let Some((tab, _)) = [
@@ -1290,6 +1584,8 @@ impl Layout {
         .find(|(_, rect)| rect.contains(x, y))
         {
             Some(Hit::BrowseTab(tab))
+        } else if media_box.contains(x, y) {
+            Some(Hit::MediaCycle)
         } else {
             None
         }
@@ -1341,11 +1637,12 @@ mod tests {
     fn xeneon_edge_gets_the_wide_layout() {
         let l = Layout::build(2560, 720, 2);
         assert!(l.wide);
+        assert!(!l.narrow);
         assert_eq!((l.grid_w, l.grid_h), (1280, 360));
         assert_eq!(l.factor, 1.0);
-        assert_eq!(l.record.r, 160);
-        assert_eq!(l.title_px, 28);
-        assert_eq!(l.icon_scale, 3);
+        assert_eq!(l.record.r, 102);
+        assert_eq!(l.title_px, 26);
+        assert_eq!(l.icon_scale, 2);
     }
 
     #[test]
@@ -1411,10 +1708,9 @@ mod tests {
         assert!(!Layout::build(3840, 2160, 3).wide);
         assert!(!Layout::build(3440, 1440, 2).wide);
         // A tall window is narrow, a 16:9 fullscreen is not.
-        let narrow = |l: &Layout| l.viz.w >= l.grid_w - 2 * (l.grid_w / 30).max(8);
-        assert!(narrow(&Layout::build(1402, 1708, 2)));
-        assert!(narrow(&Layout::build(700, 900, 2)));
-        assert!(!narrow(&Layout::build(1920, 1080, 2)));
+        assert!(Layout::build(1402, 1708, 2).narrow);
+        assert!(Layout::build(700, 900, 2).narrow);
+        assert!(!Layout::build(1920, 1080, 2).narrow);
     }
 
     #[test]

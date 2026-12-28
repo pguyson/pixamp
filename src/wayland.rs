@@ -374,10 +374,12 @@ impl Ui {
 
     fn animating(&self) -> bool {
         let m = &self.app.model;
+        let now = Instant::now();
         m.is_playing()
             || m.spinning()
             || m.viz.iter().any(|v| *v > 0.004)
             || m.seek_drag.is_some()
+            || m.has_active_fx(now)
             || self.marquee
     }
 
@@ -413,9 +415,12 @@ impl Ui {
         }
         if now.duration_since(self.last_save) > Duration::from_secs(60) {
             self.last_save = now;
-            if let Err(e) = config::save_listening(&self.app.state_path, &self.app.model.listening)
-            {
-                tracing::warn!("saving listening time: {e}");
+            if let Err(e) = config::save_monitor_state(
+                &self.app.state_path,
+                &self.app.model.listening,
+                self.app.model.media,
+            ) {
+                tracing::warn!("saving monitor state: {e}");
             }
         }
         if self.frame_callback_stale(now) {
@@ -626,7 +631,17 @@ impl Ui {
             let command = self.app.model.press(hit, fraction, caps, now);
             self.send(command);
         } else {
+            let media_before = self.app.model.media;
             let commands = self.app.model.press_screen(hit, now);
+            if self.app.model.media != media_before
+                && let Err(e) = config::save_monitor_state(
+                    &self.app.state_path,
+                    &self.app.model.listening,
+                    self.app.model.media,
+                )
+            {
+                tracing::warn!("saving media format: {e}");
+            }
             self.send_ui(commands);
         }
     }

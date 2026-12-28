@@ -10,18 +10,26 @@ use crate::canvas::{Canvas, Mask, Rect, Rgba, opaque};
 use crate::i18n;
 use crate::layout::{Hit, Layout, ScreenLayout};
 use crate::model::{
-    BrowseView, EditorField, LEVEL_SECONDS, Model, Screen, SetupStep, State, format_time,
+    BrowseView, EditorField, LEVEL_SECONDS, MediaFormat, Model, Screen, SetupStep, State,
+    format_time,
 };
+use crate::palette::{Palette, mixed_towards};
 use crate::spotify::branding;
 use crate::spotify::web::{MusicKind, WebItem};
 use crate::sprites;
 use crate::text::{Text, Weight};
 
+const WHITE: [u8; 3] = [255, 255, 255];
+const BLACK: [u8; 3] = [0, 0, 0];
+
 /// Paint the Canvas for the Model's state at `now`.
 pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: Instant) {
-    let palette = match m.state(now) {
-        State::Dimmed => m.palette.dimmed(0.2),
-        _ => m.palette,
+    let palette = if m.state(now) == State::Dimmed && (m.dim_factor - 1.0).abs() < 0.001 {
+        m.palette.dimmed(0.2)
+    } else if m.dim_factor < 0.999 {
+        m.palette.dimmed(m.dim_factor)
+    } else {
+        m.palette
     };
     let bg = |i: usize| opaque(palette.bg[i]);
     let ink = |i: usize| opaque(palette.ink[i]);
@@ -29,6 +37,7 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
     let screen_layout = l.screen_layout(&m.screen, m.confirmation.is_some());
     if !matches!(m.screen, Screen::Playback | Screen::Idle) {
         draw_screen(m, l, text, canvas, now, &palette, &screen_layout);
+        draw_particles(m, l, canvas, &palette);
         return;
     }
 
@@ -36,10 +45,34 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
     let live = m.has_track();
     let playing = m.is_playing();
 
-    // Left: the Record.
-    record(m, l, text, canvas, &palette, now);
+    // 1. Unified 16-bit RPG Top HUD Banner.
+    draw_hud_banner(m, l, text, canvas, &palette, &screen_layout, now);
 
-    // Centre: track info, bars, Transport.
+    // 2. Left (or Top, in Narrow) Hero RPG Card.
+    canvas.rpg_frame(l.left_card, bg(1), ink(2), bg(0), bg(3));
+
+    // Animated physical media deck (Vinyl / Cassette / LaserDisc / CD)
+    // keeping Album Art square, static, uncropped, original-colour (ADR-0007).
+    draw_media(m, l, text, canvas, &palette, now);
+
+    // Tactile 4-format selector buttons ([VNL] [TAPE] [LD] [CD]).
+    for (fmt, rect) in MediaFormat::ALL.into_iter().zip(l.media_buttons) {
+        arcade_text_button(
+            text,
+            canvas,
+            rect,
+            Hit::MediaFormat(fmt),
+            fmt.short_label(),
+            m,
+            &palette,
+            true,
+            m.media == fmt,
+        );
+    }
+
+    // Track info with smooth slide-in on track change.
+    let align = if l.wide { Align::Left } else { Align::Center };
+    let slide_x = ((1.0 - m.track_anim) * 18.0 * l.factor).round() as i32;
     let title = m
         .player
         .as_ref()
@@ -51,13 +84,24 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
                 i18n::tr(lang(), i18n::Key::Idle)
             }
         });
+    let title_box = l.title.translate(slide_x, 0);
     let title_color = if live { ink(3) } else { ink(1) };
+    if live {
+        line(
+            text,
+            canvas,
+            &title,
+            st(l.title_px, Weight::SemiBold, opaque(palette.well), align),
+            title_box.translate(1, 1),
+            now,
+        );
+    }
     line(
         text,
         canvas,
         &title,
-        st(l.title_px, Weight::SemiBold, title_color, Align::Left),
-        l.title,
+        st(l.title_px, Weight::SemiBold, title_color, align),
+        title_box,
         now,
     );
     let artists = m
@@ -69,8 +113,8 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
         text,
         canvas,
         &artists,
-        st(l.artist_px, Weight::Regular, ink(2), Align::Left),
-        l.artist,
+        st(l.artist_px, Weight::Regular, ink(2), align),
+        l.artist.translate(slide_x, 0),
         now,
     );
     if let Some((notice, _)) = &m.notice {
@@ -78,269 +122,45 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
             l.album_px,
             Weight::Regular,
             opaque(palette.status[0].bright),
-            Align::Left,
+            align,
         );
         line(text, canvas, notice, style, l.album, now);
+    } else if let Some(unavail) = &m.unavailable_notice {
+        let style = st(
+            l.album_px,
+            Weight::Regular,
+            opaque(palette.status[0].bright),
+            align,
+        );
+        line(text, canvas, unavail, style, l.album, now);
     } else if let Some(album) = m.player.as_ref().and_then(|p| p.track.album.clone()) {
         line(
             text,
             canvas,
             &album,
-            st(l.album_px, Weight::Regular, ink(1), Align::Left),
-            l.album,
+            st(l.album_px, Weight::Regular, ink(1), align),
+            l.album.translate(slide_x, 0),
             now,
         );
     }
 
-    // HP bar: track progress, or the seek preview under the finger.
-    let length = m.player.as_ref().and_then(|p| p.track.length_us);
-    let shown_us = match (m.seek_drag, length) {
-        (Some(f), Some(len)) if len > 0 => (f * len as f64) as i64,
-        _ => m.position_now_us(),
-    };
-    let progress = match (length, m.seek_drag) {
-        (Some(len), Some(f)) if len > 0 => Some(f),
-        (Some(len), None) if len > 0 => Some(shown_us as f64 / len as f64),
-        _ => None,
-    };
-    let hp_colors = BarColors {
-        fill: opaque(palette.accent),
-        frame: ink(2),
-        track: bg(1),
-        notch: bg(0),
-    };
-    bar(canvas, l.hp, progress.unwrap_or(0.0), hp_colors, l.hp.h / 2);
-    if let Some(f) = m.seek_drag {
-        let inner = l.hp.inset(2);
-        let x = inner.x + (f.clamp(0.0, 1.0) * (inner.w - 2) as f64).round() as i32;
-        canvas.rect(
-            Rect::new(x, inner.y, 2, inner.h),
-            opaque(palette.accent_ink),
-        );
-    }
-    let small_left = st(l.small_px, Weight::Regular, ink(2), Align::Left);
-    line(
-        text,
-        canvas,
-        &format_time(shown_us),
-        small_left,
-        l.time_left,
-        now,
-    );
-    if let Some(len) = length.filter(|len| *len > 0) {
-        let left = (len - shown_us).max(0);
-        line(
-            text,
-            canvas,
-            &format!("-{}", format_time(left)),
-            st(l.small_px, Weight::Regular, ink(2), Align::Right),
-            l.time_right,
-            now,
-        );
-    }
+    // RPG HP Bar with pixel heart + "HP" prefix.
+    draw_rpg_hp_bar(m, l, text, canvas, &palette, now);
 
-    // XP bar: today's Listening Time towards the next Level.
-    let (level, towards) = m.level();
-    let xp_colors = BarColors {
-        fill: opaque(palette.status[1].bright),
-        frame: ink(1),
-        track: bg(1),
-        notch: bg(0),
-    };
-    bar(canvas, l.xp, f64::from(towards), xp_colors, l.xp.w / 8);
-    line(
-        text,
-        canvas,
-        &format!("{} {level}", i18n::tr(lang(), i18n::Key::Level)),
-        st(l.small_px, Weight::Regular, ink(2), Align::Left),
-        l.level_left,
-        now,
-    );
-    let minutes = ((LEVEL_SECONDS * (1.0 - f64::from(towards))) / 60.0).ceil() as u32;
-    line(
-        text,
-        canvas,
-        &i18n::tr(lang(), i18n::Key::MinutesToNext).replace("{n}", &minutes.to_string()),
-        st(l.small_px, Weight::Regular, ink(1), Align::Right),
-        l.level_right,
-        now,
-    );
-
-    // Transport.
-    let play_icon = if playing {
-        sprites::pause()
-    } else {
-        sprites::play()
-    };
-    button(
-        canvas,
-        l.prev,
-        &sprites::prev(),
-        l.icon_scale,
-        &palette,
-        Look {
-            pressed: m.pressed == Some(Hit::Prev),
-            hovered: m.hover == Some(Hit::Prev),
-            enabled: caps.can_previous,
-        },
-    );
-    button(
-        canvas,
-        l.play,
-        &play_icon,
-        l.icon_scale,
-        &palette,
-        Look {
-            pressed: m.pressed == Some(Hit::Play),
-            hovered: m.hover == Some(Hit::Play),
-            enabled: caps.can_play || caps.can_pause,
-        },
-    );
-    button(
-        canvas,
-        l.next,
-        &sprites::next(),
-        l.icon_scale,
-        &palette,
-        Look {
-            pressed: m.pressed == Some(Hit::Next),
-            hovered: m.hover == Some(Hit::Next),
-            enabled: caps.can_go_next,
-        },
-    );
-    let shuffle_on = m.player.as_ref().and_then(|p| p.shuffle);
-    let repeat = m.player.as_ref().and_then(|p| p.loop_status.clone());
-    if let Some(on) = shuffle_on {
-        let look = Look {
-            pressed: m.pressed == Some(Hit::Shuffle),
-            hovered: m.hover == Some(Hit::Shuffle),
-            enabled: caps.can_shuffle,
-        };
-        toggle(
-            canvas,
-            l.shuffle,
-            &sprites::shuffle(),
-            l.aux_icon_scale,
-            &palette,
-            look,
-            on,
-        );
-    }
-    if let Some(mode) = repeat {
-        let look = Look {
-            pressed: m.pressed == Some(Hit::Repeat),
-            hovered: m.hover == Some(Hit::Repeat),
-            enabled: caps.can_repeat,
-        };
-        toggle(
-            canvas,
-            l.repeat,
-            &sprites::repeat(),
-            l.aux_icon_scale,
-            &palette,
-            look,
-            mode != "None",
-        );
-    }
-
-    // Right: Visualizer, clock, Status.
-    visualizer(m, l, canvas, &palette);
-
-    if let Some(clock) = m.clock.first() {
-        line(
-            text,
-            canvas,
-            &clock.time,
-            st(l.clock_px, Weight::SemiBold, ink(3), Align::Right),
-            l.clock,
-            now,
-        );
-        line(
-            text,
-            canvas,
-            &clock.date,
-            st(l.small_px, Weight::Regular, ink(2), Align::Left),
-            l.date,
-            now,
-        );
-    }
-    if !m.zones.is_empty() {
-        let style = st(l.small_px, Weight::Regular, ink(1), Align::Right);
-        line(text, canvas, &m.zones.join("  ·  "), style, l.zones, now);
-    }
-    if matches!(m.screen, Screen::Playback)
-        && let Some(status) = m.status
-    {
-        let mut parts = Vec::new();
-        if let Some(pct) = status.battery_pct {
-            let charging = status.charging.unwrap_or(false);
-            parts.push(format!("BAT {pct}%{}", if charging { "+" } else { "" }));
-        }
-        parts.push(format!("CPU {:.0}%", status.cpu_pct));
-        parts.push(format!("MEM {:.0}%", status.mem_pct));
-        if let Some(t) = status.temp_c {
-            parts.push(format!("{t:.0}C"));
-        }
-        let color = if status.battery_pct.is_some_and(|pct| pct <= 20)
-            && !status.charging.unwrap_or(false)
-        {
-            opaque(palette.status[0].bright)
-        } else {
-            ink(2)
-        };
-        let status_box = Rect::new(
-            l.status.x,
-            l.status.y,
-            (l.status.w - screen_layout.logout.w - 4).max(0),
-            l.status.h,
-        );
-        if status_box.w > 0 {
-            line(
-                text,
-                canvas,
-                &parts.join("   "),
-                st(l.small_px, Weight::Regular, color, Align::Left),
-                status_box,
-                now,
-            );
-        }
-    }
-
-    // Dedicated Spotify attribution slot, adjacent link-back button, and the
-    // Account Logout/pairing touches on the footer strip.
-    branding::draw_logo(canvas, screen_layout.logo, bg(0));
-    screen_button(
-        text,
-        canvas,
-        screen_layout.link_back,
-        Hit::LinkBack,
-        link_label(m),
-        m,
-        &palette,
-        true,
-    );
-    screen_button(
-        text,
-        canvas,
-        screen_layout.logout,
-        Hit::Logout,
-        "LOGOUT",
-        m,
-        &palette,
-        m.account_signed_in,
-    );
+    // Transport (on Playback) or spacious PAIR / API KEY actions (on Idle).
     if matches!(m.screen, Screen::Idle) {
-        screen_button(
+        arcade_text_button(
             text,
             canvas,
             screen_layout.pair,
             Hit::Pair,
-            "PAIR",
+            "PAIR DEVICE",
             m,
             &palette,
             m.account_signed_in && m.playback_enabled && m.pair_allowed,
+            m.account_signed_in && m.playback_enabled && m.pair_allowed,
         );
-        screen_button(
+        arcade_text_button(
             text,
             canvas,
             screen_layout.soloist_key,
@@ -353,10 +173,222 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
             m,
             &palette,
             m.account_signed_in && m.playback_enabled && (m.pair_allowed || m.expired_build),
+            false,
+        );
+    } else {
+        let play_icon = if playing {
+            sprites::pause()
+        } else {
+            sprites::play()
+        };
+        arcade_icon_button(
+            canvas,
+            l.prev,
+            &sprites::prev(),
+            l.icon_scale,
+            &palette,
+            Look {
+                pressed: m.pressed == Some(Hit::Prev),
+                hovered: m.hover == Some(Hit::Prev),
+                enabled: caps.can_previous,
+            },
+            false,
+        );
+        arcade_icon_button(
+            canvas,
+            l.play,
+            &play_icon,
+            l.icon_scale,
+            &palette,
+            Look {
+                pressed: m.pressed == Some(Hit::Play),
+                hovered: m.hover == Some(Hit::Play),
+                enabled: caps.can_play || caps.can_pause,
+            },
+            caps.can_play || caps.can_pause,
+        );
+        arcade_icon_button(
+            canvas,
+            l.next,
+            &sprites::next(),
+            l.icon_scale,
+            &palette,
+            Look {
+                pressed: m.pressed == Some(Hit::Next),
+                hovered: m.hover == Some(Hit::Next),
+                enabled: caps.can_go_next,
+            },
+            false,
+        );
+        let shuffle_on = m.player.as_ref().and_then(|p| p.shuffle);
+        let repeat = m.player.as_ref().and_then(|p| p.loop_status.clone());
+        if let Some(on) = shuffle_on {
+            arcade_icon_button(
+                canvas,
+                l.shuffle,
+                &sprites::shuffle(),
+                l.aux_icon_scale,
+                &palette,
+                Look {
+                    pressed: m.pressed == Some(Hit::Shuffle),
+                    hovered: m.hover == Some(Hit::Shuffle),
+                    enabled: caps.can_shuffle,
+                },
+                caps.can_shuffle && on,
+            );
+        }
+        if let Some(mode) = repeat {
+            arcade_icon_button(
+                canvas,
+                l.repeat,
+                &sprites::repeat(),
+                l.aux_icon_scale,
+                &palette,
+                Look {
+                    pressed: m.pressed == Some(Hit::Repeat),
+                    hovered: m.hover == Some(Hit::Repeat),
+                    enabled: caps.can_repeat,
+                },
+                caps.can_repeat && mode != "None",
+            );
+        }
+    }
+
+    // 3. Full-Height Mirror-Reflection Spectrum Analyzer.
+    visualizer(m, l, text, canvas, &palette, now);
+
+    // Narrow layout places Clock/Date/Zones/Status on a neat row above Attribution.
+    if l.narrow {
+        draw_meta_strip(m, l, text, canvas, &palette, now);
+    }
+
+    // 4. Dedicated Spotify Attribution Tray (official logo + generous exclusion zone + Link Back).
+    canvas.rect(l.attr_card, bg(1));
+    canvas.thick_frame(l.attr_card, 2, ink(1));
+    branding::draw_logo(canvas, screen_layout.logo, bg(1));
+    arcade_text_button(
+        text,
+        canvas,
+        screen_layout.link_back,
+        Hit::LinkBack,
+        link_label(m),
+        m,
+        &palette,
+        true,
+        false,
+    );
+
+    // Celebratory pixel confetti on Level Up.
+    draw_particles(m, l, canvas, &palette);
+}
+
+/// Unified 16-bit RPG Top HUD Banner: Star LV, XP bar, vitals, clock/date/zones,
+/// and Browse/Logout arcade buttons.
+fn draw_hud_banner(
+    m: &Model,
+    l: &Layout,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    sl: &ScreenLayout,
+    now: Instant,
+) {
+    let bg = |i: usize| opaque(palette.bg[i]);
+    let ink = |i: usize| opaque(palette.ink[i]);
+    canvas.dither(l.hud, bg(1), bg(2));
+    canvas.thick_frame(l.hud, 2, ink(2));
+
+    // Star sprite + LV badge.
+    let (level, towards) = m.level();
+    let star_color = if m.xp_flash > 0.01 {
+        opaque(palette.accent)
+    } else {
+        opaque(palette.status[1].bright)
+    };
+    let star_scale = (l.level_left.h / 18).clamp(1, 2);
+    let star_sz = 16 * star_scale;
+    let star_y = l.level_left.y + (l.level_left.h - star_sz) / 2;
+    if l.level_left.w > star_sz + 14 {
+        let star_mask = sprites::star().scaled(star_scale);
+        canvas.mask(&star_mask, l.level_left.x, star_y, Some(l.hud), star_color);
+        let lv_box = Rect::new(
+            l.level_left.x + star_sz + 3,
+            l.level_left.y,
+            (l.level_left.w - star_sz - 3).max(1),
+            l.level_left.h,
+        );
+        let lv_px = (l.small_px + 1).min((lv_box.h.saturating_sub(2)).max(8) as u32);
+        line(
+            text,
+            canvas,
+            &format!("{}.{level:02}", i18n::tr(lang(), i18n::Key::Level)),
+            st(lv_px, Weight::SemiBold, star_color, Align::Left),
+            lv_box,
+            now,
+        );
+    } else {
+        let lv_px = l
+            .small_px
+            .min((l.level_left.h.saturating_sub(2)).max(8) as u32);
+        line(
+            text,
+            canvas,
+            &format!("LV.{level}"),
+            st(lv_px, Weight::SemiBold, star_color, Align::Left),
+            l.level_left,
+            now,
         );
     }
-    for (index, label) in ["SEARCH", "LIBRARY", "QUEUE"].into_iter().enumerate() {
-        screen_button(
+
+    // Inline RPG XP gauge.
+    canvas.rect(l.xp, opaque(palette.well));
+    canvas.frame(l.xp, ink(2));
+    let xp_inner = l.xp.inset(2);
+    if xp_inner.w > 0 && xp_inner.h > 0 {
+        let fill_w = ((xp_inner.w as f32) * towards.clamp(0.0, 1.0)).round() as i32;
+        let xp_fill = if m.xp_flash > 0.01 {
+            palette.ink[3]
+        } else {
+            palette.status[1].bright
+        };
+        if fill_w > 0 {
+            canvas.rect(
+                Rect::new(xp_inner.x, xp_inner.y, fill_w, xp_inner.h),
+                opaque(xp_fill),
+            );
+            canvas.rect(
+                Rect::new(xp_inner.x, xp_inner.y, fill_w, 2.min(xp_inner.h)),
+                opaque(mixed_towards(xp_fill, WHITE, 0.35)),
+            );
+        }
+    }
+    let minutes = ((LEVEL_SECONDS * (1.0 - f64::from(towards))) / 60.0).ceil() as u32;
+    let rem_px = l
+        .small_px
+        .min((l.level_right.h.saturating_sub(2)).max(8) as u32);
+    line(
+        text,
+        canvas,
+        &format!("{minutes}m"),
+        st(rem_px, Weight::SemiBold, ink(1), Align::Left),
+        l.level_right,
+        now,
+    );
+
+    // Wide & Standard draw Status, Clock, Date and extra Zones inside the HUD banner.
+    if !l.narrow {
+        draw_meta_strip(m, l, text, canvas, palette, now);
+    }
+
+    // Top HUD nav buttons: SEARCH / LIBRARY / QUEUE / LOGOUT.
+    let compact_tabs = l.playback_tabs[0].w < 58;
+    let tab_labels = if compact_tabs {
+        ["SRC", "LIB", "QUE"]
+    } else {
+        ["SEARCH", "LIBRARY", "QUEUE"]
+    };
+    for (index, label) in tab_labels.into_iter().enumerate() {
+        arcade_text_button(
             text,
             canvas,
             l.playback_tabs[index],
@@ -367,8 +399,208 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
             }),
             label,
             m,
-            &palette,
+            palette,
             m.account_signed_in,
+            false,
+        );
+    }
+    arcade_text_button(
+        text,
+        canvas,
+        sl.logout,
+        Hit::Logout,
+        if sl.logout.w < 58 { "OUT" } else { "LOGOUT" },
+        m,
+        palette,
+        m.account_signed_in,
+        false,
+    );
+}
+
+/// System vitals + local clock, date and extra time zones.
+fn draw_meta_strip(
+    m: &Model,
+    l: &Layout,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    now: Instant,
+) {
+    let ink = |i: usize| opaque(palette.ink[i]);
+    let meta_px = l.small_px.min((l.clock.h.saturating_sub(2)).max(8) as u32);
+    if let Some(clock) = m.clock.first() {
+        line(
+            text,
+            canvas,
+            &clock.time,
+            st(
+                l.clock_px.min((l.clock.h.saturating_sub(1)).max(8) as u32),
+                Weight::SemiBold,
+                ink(3),
+                if l.narrow { Align::Left } else { Align::Right },
+            ),
+            l.clock,
+            now,
+        );
+        line(
+            text,
+            canvas,
+            &clock.date,
+            st(
+                meta_px,
+                Weight::Regular,
+                ink(2),
+                if l.narrow { Align::Left } else { Align::Right },
+            ),
+            l.date,
+            now,
+        );
+    }
+    if !m.zones.is_empty() {
+        line(
+            text,
+            canvas,
+            &m.zones.join(" · "),
+            st(meta_px, Weight::Regular, ink(1), Align::Right),
+            l.zones,
+            now,
+        );
+    }
+    if let Some(status) = m.status {
+        let mut parts = Vec::new();
+        if let Some(pct) = status.battery_pct {
+            let charging = status.charging.unwrap_or(false);
+            parts.push(format!("BAT {pct}%{}", if charging { "+" } else { "" }));
+        }
+        parts.push(format!("CPU {:.0}%", status.cpu_pct));
+        parts.push(format!("MEM {:.0}%", status.mem_pct));
+        if let Some(t) = status.temp_c {
+            parts.push(format!("{t:.0}°C"));
+        }
+        let color = if status.battery_pct.is_some_and(|pct| pct <= 20)
+            && !status.charging.unwrap_or(false)
+        {
+            opaque(palette.status[0].bright)
+        } else {
+            ink(2)
+        };
+        let status_px = l.small_px.min((l.status.h.saturating_sub(2)).max(8) as u32);
+        line(
+            text,
+            canvas,
+            &parts.join(" · "),
+            st(
+                status_px,
+                Weight::SemiBold,
+                color,
+                if l.narrow { Align::Right } else { Align::Left },
+            ),
+            l.status,
+            now,
+        );
+    }
+}
+
+/// RPG HP Bar with pixel heart sprite, segmented accent fill + specular shine,
+/// seek cursor, and elapsed/remaining timestamps.
+fn draw_rpg_hp_bar(
+    m: &Model,
+    l: &Layout,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    now: Instant,
+) {
+    let ink = |i: usize| opaque(palette.ink[i]);
+    let heart_col = opaque(palette.status[0].bright);
+    // Heart icon + "HP" label cleanly tucked left of `l.hp`.
+    let lead_w = (l.hp.x - l.title.x).max(0);
+    if lead_w >= 18 {
+        let scale = (l.hp.h / 18).clamp(1, 2);
+        let sz = 16 * scale;
+        let hx = l.title.x.max(l.hp.x - lead_w);
+        let hy = l.hp.y + (l.hp.h - sz) / 2;
+        canvas.mask(&sprites::heart().scaled(scale), hx, hy, None, heart_col);
+        if lead_w >= sz + 18 {
+            let hp_label_box = Rect::new(hx + sz + 2, l.hp.y, lead_w - sz - 4, l.hp.h);
+            let px = l.small_px.min((l.hp.h.saturating_sub(2)).max(8) as u32);
+            line(
+                text,
+                canvas,
+                "HP",
+                st(px, Weight::SemiBold, heart_col, Align::Left),
+                hp_label_box,
+                now,
+            );
+        }
+    }
+
+    let length = m.player.as_ref().and_then(|p| p.track.length_us);
+    let shown_us = match (m.seek_drag, length) {
+        (Some(f), Some(len)) if len > 0 => (f * len as f64) as i64,
+        _ => m.position_now_us(),
+    };
+    let progress = match (length, m.seek_drag) {
+        (Some(len), Some(f)) if len > 0 => Some(f),
+        (Some(len), None) if len > 0 => Some(shown_us as f64 / len as f64),
+        _ => None,
+    };
+
+    let active_frame = if m.hover == Some(Hit::Hp) || m.seek_drag.is_some() {
+        opaque(palette.accent)
+    } else {
+        ink(3)
+    };
+    canvas.rect(l.hp, opaque(palette.well));
+    canvas.thick_frame(l.hp, 2, active_frame);
+    let inner = l.hp.inset(3);
+    if inner.w > 0 && inner.h > 0 {
+        let fill_w = ((inner.w as f64) * progress.unwrap_or(0.0).clamp(0.0, 1.0)).round() as i32;
+        if fill_w > 0 {
+            canvas.rect(
+                Rect::new(inner.x, inner.y, fill_w, inner.h),
+                opaque(palette.accent),
+            );
+            // Crisp 16-bit specular shine along top of filled HP bar.
+            let shine = mixed_towards(palette.accent, WHITE, 0.38);
+            canvas.rect(
+                Rect::new(inner.x, inner.y, fill_w, 3.min(inner.h)),
+                opaque(shine),
+            );
+        }
+        // Dark vertical RPG segment notches.
+        let seg = (l.hp.h / 2).clamp(6, 14);
+        let mut sx = inner.x + seg;
+        while sx < inner.right() - 1 {
+            canvas.rect_alpha(Rect::new(sx, inner.y, 2, inner.h), palette.bg[0], 170);
+            sx += seg;
+        }
+        if let Some(f) = m.seek_drag {
+            let cx = inner.x + (f.clamp(0.0, 1.0) * (inner.w - 3).max(0) as f64).round() as i32;
+            canvas.rect(Rect::new(cx, inner.y, 3, inner.h), ink(3));
+        }
+    }
+
+    let time_px = l
+        .small_px
+        .min((l.time_left.h.saturating_sub(1)).max(8) as u32);
+    line(
+        text,
+        canvas,
+        &format_time(shown_us),
+        st(time_px, Weight::SemiBold, ink(3), Align::Left),
+        l.time_left,
+        now,
+    );
+    if let Some(len) = length.filter(|len| *len > 0) {
+        let left = (len - shown_us).max(0);
+        line(
+            text,
+            canvas,
+            &format!("-{}", format_time(left)),
+            st(time_px, Weight::SemiBold, ink(2), Align::Right),
+            l.time_right,
+            now,
         );
     }
 }
@@ -378,60 +610,595 @@ fn lang() -> &'static str {
     i18n::language()
 }
 
-/// The Record: a vinyl whose label is the Album Art, turning with the Player.
-fn record(
+/// Render the active physical media deck (`Vinyl`, `Cassette`, `LaserDisc`, `Cd`)
+/// with a snappy eject/load bounce on switch. Album Art is ALWAYS square,
+/// uncropped, static, original-colour and clear of overlays (ADR-0007).
+fn draw_media(
     m: &Model,
     l: &Layout,
     text: &mut Text,
     canvas: &mut Canvas,
-    palette: &crate::palette::Palette,
-    _now: Instant,
+    palette: &Palette,
+    now: Instant,
 ) {
-    let _ = text;
-    let (cx, cy, r) = (l.record.cx as f32, l.record.cy as f32, l.record.r as f32);
+    let pop_y = (((1.0 - m.media_anim) * std::f32::consts::PI).sin() * 10.0 * l.factor).round();
+    let cx = l.record.cx as f32;
+    let cy = l.record.cy as f32 + pop_y;
+    let r = l.record.r as f32;
+    let progress = m
+        .seek_drag
+        .or_else(|| m.track_progress())
+        .unwrap_or(0.35)
+        .clamp(0.0, 1.0) as f32;
+
+    match m.media {
+        MediaFormat::Vinyl => draw_vinyl(m, canvas, palette, cx, cy, r),
+        MediaFormat::Cassette => draw_cassette(m, text, canvas, palette, cx, cy, r, progress, now),
+        MediaFormat::LaserDisc => {
+            draw_laserdisc(m, text, canvas, palette, cx, cy, r, progress, now)
+        }
+        MediaFormat::Cd => draw_cd(m, text, canvas, palette, cx, cy, r, now),
+    }
+}
+
+/// Paint square uncropped Album Art (or pixel eighth-note placeholder) into `cover`.
+fn draw_media_art(m: &Model, canvas: &mut Canvas, palette: &Palette, cover: Rect) {
+    if cover.w <= 0 || cover.h <= 0 {
+        return;
+    }
+    match (&m.art, m.has_track()) {
+        (Some(art), true) => draw_art_square(canvas, cover, art),
+        _ => {
+            let placeholder = crate::album::placeholder(crate::album::ART_SIZE, palette.ink);
+            draw_art_square(canvas, cover, &placeholder);
+        }
+    }
+}
+
+/// 12" 16-bit Vinyl Record: dark concentric grooves, beat-reactive halo,
+/// 4 spinning beat-marker squares, and static square Album Art.
+fn draw_vinyl(m: &Model, canvas: &mut Canvas, palette: &Palette, cx: f32, cy: f32, r: f32) {
     let ink = |i: usize| opaque(palette.ink[i]);
     let bg = |i: usize| opaque(palette.bg[i]);
-    let label_r = r * 0.4;
-    canvas.disc(cx, cy, r, bg(1));
-    let mut rr = label_r + 8.0;
+    if m.is_playing() && m.has_track() && m.beat_pulse > 0.25 {
+        let alpha = (m.beat_pulse * 190.0).clamp(0.0, 220.0) as u8;
+        canvas.ring_alpha(cx, cy, r + 5.0, r + 2.5, palette.accent, alpha);
+    }
+    canvas.disc(cx, cy, r + 2.0, ink(2));
+    let body = if palette.light {
+        mixed_towards(palette.bg[2], BLACK, 0.30)
+    } else {
+        palette.well
+    };
+    canvas.disc(cx, cy, r, opaque(body));
+
+    let art_side = ((r * 0.80).floor() as i32) & !1;
+    let min_r = (art_side as f32 * 0.74).ceil();
+    let mut gr = min_r;
     let mut band = 0;
-    while rr < r - 4.0 {
+    while gr < r - 3.0 {
         canvas.ring(
             cx,
             cy,
-            rr + 2.0,
-            rr,
+            gr + 2.0,
+            gr,
             if band % 2 == 0 { bg(2) } else { bg(1) },
         );
-        rr += 6.0;
+        gr += 6.0;
         band += 1;
     }
-    canvas.ring(cx, cy, r, r - 2.0, ink(2));
-    // Only the vinyl grooves/body spin; the Album Art label stays square,
-    // uncropped and static.
-    let groove_r = (label_r * 1.7).min(r - 6.0);
-    if groove_r > label_r + 8.0 {
-        let (sin, cos) = m.record_angle.sin_cos();
-        canvas.disc(cx + groove_r * cos, cy + groove_r * sin, 3.0, bg(2));
-    }
-    canvas.disc(cx, cy, 5.0, bg(0));
-    canvas.ring(cx, cy, 5.0, 4.0, ink(1));
-    let label = Rect::new(
-        (cx - label_r).floor() as i32,
-        (cy - label_r).floor() as i32,
-        (2.0 * label_r).ceil() as i32,
-        (2.0 * label_r).ceil() as i32,
-    );
-    let mono = palette.ink;
-    let source = match (&m.art, m.has_track()) {
-        (Some(art), true) => art,
-        _ => {
-            let placeholder = crate::album::placeholder(crate::album::ART_SIZE, mono);
-            draw_art_square(canvas, label, &placeholder);
-            return;
+
+    // 4 spinning beat-marker squares on the grooves.
+    if r - min_r > 8.0 {
+        let mr = (min_r + r - 6.0) * 0.5;
+        for i in 0..4 {
+            let a = m.record_angle + i as f32 * std::f32::consts::FRAC_PI_2;
+            let mx = (cx + a.cos() * mr).round() as i32;
+            let my = (cy + a.sin() * mr).round() as i32;
+            let col = if i == 0 {
+                opaque(palette.accent)
+            } else {
+                ink(2)
+            };
+            canvas.rect(Rect::new(mx - 3, my - 3, 6, 6), col);
         }
+    }
+
+    let ax = (cx - art_side as f32 * 0.5).round() as i32;
+    let ay = (cy - art_side as f32 * 0.5).round() as i32;
+    let cover = Rect::new(ax, ay, art_side, art_side);
+    canvas.rect(
+        Rect::new(cover.x - 3, cover.y - 3, cover.w + 6, cover.h + 6),
+        ink(3),
+    );
+    canvas.rect(
+        Rect::new(cover.x - 1, cover.y - 1, cover.w + 2, cover.h + 2),
+        bg(0),
+    );
+    draw_media_art(m, canvas, palette, cover);
+}
+
+/// Retro Audio Cassette Tape: chamfered plastic shell, corner screws,
+/// upper J-card label framing uncropped square Album Art (`SIDE A` / `CrO2 90`),
+/// recessed tape window with two spinning 6-tooth hubs & progress-sized spools,
+/// moving accent tape ticks, and bottom pinch-roller bridge.
+#[allow(clippy::too_many_arguments)]
+fn draw_cassette(
+    m: &Model,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    progress: f32,
+    now: Instant,
+) {
+    let ink = |i: usize| opaque(palette.ink[i]);
+    let bg = |i: usize| opaque(palette.bg[i]);
+    let cw = (r * 2.16).round() as i32;
+    let ch = (r * 1.90).round() as i32;
+    let x = (cx - cw as f32 * 0.5).round() as i32;
+    let y = (cy - ch as f32 * 0.5).round() as i32;
+    let shell = Rect::new(x, y, cw, ch);
+
+    // Hard drop shadow + beat-reactive outer outline.
+    canvas.rect(shell.translate(4, 4), opaque(palette.well));
+    if m.is_playing() && m.has_track() && m.beat_pulse > 0.35 {
+        let a = (m.beat_pulse * 180.0).clamp(0.0, 210.0) as u8;
+        let halo = Rect::new(x - 3, y - 3, cw + 6, ch + 6);
+        canvas.rect_alpha(Rect::new(halo.x, halo.y, halo.w, 2), palette.accent, a);
+        canvas.rect_alpha(
+            Rect::new(halo.x, halo.bottom() - 2, halo.w, 2),
+            palette.accent,
+            a,
+        );
+        canvas.rect_alpha(Rect::new(halo.x, halo.y, 2, halo.h), palette.accent, a);
+        canvas.rect_alpha(
+            Rect::new(halo.right() - 2, halo.y, 2, halo.h),
+            palette.accent,
+            a,
+        );
+    }
+
+    canvas.chamfer_rect(shell, 4, bg(2), ink(2), opaque(palette.well));
+    canvas.thick_frame(shell.inset(2), 2, ink(2));
+
+    // Four metallic corner screws.
+    for (sx, sy) in [
+        (x + 8, y + 8),
+        (x + cw - 12, y + 8),
+        (x + 8, y + ch - 12),
+        (x + cw - 12, y + ch - 12),
+    ] {
+        canvas.rect(Rect::new(sx, sy, 4, 4), ink(1));
+        canvas.rect(Rect::new(sx + 1, sy + 1, 2, 2), opaque(palette.well));
+    }
+
+    // Upper J-card label sticker housing the square uncropped static Album Art.
+    let pad_x = (cw / 18).max(8);
+    let lbl_x = x + pad_x;
+    let lbl_y = y + (ch / 18).max(6);
+    let lbl_w = (cw - 2 * pad_x).max(20);
+    let art_side = ((r * 0.84).floor() as i32 & !1).max(12);
+    let lbl_h = art_side + 12;
+    let lbl = Rect::new(lbl_x, lbl_y, lbl_w, lbl_h);
+    canvas.rect(lbl, bg(3));
+    canvas.frame(lbl, ink(1));
+
+    let art_x = (cx - art_side as f32 * 0.5).round() as i32;
+    let art_y = lbl_y + 6;
+    let cover = Rect::new(art_x, art_y, art_side, art_side);
+    let side_w = (art_x - lbl_x - 8).max(0);
+    if side_w >= 14 {
+        // Retro J-card stripes + SIDE A / CrO2 90 markings cleanly clear of Album Art.
+        canvas.rect(
+            Rect::new(lbl_x + 4, lbl_y + 6, side_w, 5),
+            opaque(palette.accent),
+        );
+        canvas.rect(
+            Rect::new(lbl_x + 4, lbl_y + 13, side_w, 3),
+            opaque(palette.status[0].bright),
+        );
+        canvas.rect(
+            Rect::new(cover.right() + 4, lbl_y + 6, side_w, 5),
+            opaque(palette.accent),
+        );
+        canvas.rect(
+            Rect::new(cover.right() + 4, lbl_y + 13, side_w, 3),
+            opaque(palette.status[0].bright),
+        );
+        if side_w >= 26 && lbl_h >= 54 {
+            let small = 9;
+            let big = ((r * 0.16).round() as u32).clamp(11, 18);
+            line(
+                text,
+                canvas,
+                "SIDE",
+                st(small, Weight::SemiBold, ink(1), Align::Center),
+                Rect::new(lbl_x + 3, lbl_y + 24, side_w + 2, 13),
+                now,
+            );
+            line(
+                text,
+                canvas,
+                "A",
+                st(big, Weight::SemiBold, ink(3), Align::Center),
+                Rect::new(lbl_x + 3, lbl_y + 38, side_w + 2, 22),
+                now,
+            );
+            line(
+                text,
+                canvas,
+                "CrO2",
+                st(small, Weight::SemiBold, ink(1), Align::Center),
+                Rect::new(cover.right() + 3, lbl_y + 24, side_w + 2, 13),
+                now,
+            );
+            line(
+                text,
+                canvas,
+                "90",
+                st(big, Weight::SemiBold, opaque(palette.accent), Align::Center),
+                Rect::new(cover.right() + 3, lbl_y + 38, side_w + 2, 22),
+                now,
+            );
+        }
+    }
+
+    canvas.rect(
+        Rect::new(cover.x - 2, cover.y - 2, cover.w + 4, cover.h + 4),
+        opaque(palette.well),
+    );
+    draw_media_art(m, canvas, palette, cover);
+
+    // Lower recessed tape window with two spinning geared reels.
+    let win_x = x + (cw / 14).max(10);
+    let win_y = lbl.bottom() + 6;
+    let win_w = (cw - 2 * (cw / 14).max(10)).max(24);
+    let trap_h = (ch / 11).clamp(10, 16);
+    let win_h = (shell.bottom() - win_y - trap_h - 6).max(20);
+    let win = Rect::new(win_x, win_y, win_w, win_h);
+    canvas.rect(win, opaque(palette.well));
+    canvas.thick_frame(win, 2, ink(2));
+
+    let reel_y = win.y as f32 + win.h as f32 * 0.5;
+    let left_rx = win.x as f32 + win.w as f32 * 0.25;
+    let right_rx = win.x as f32 + win.w as f32 * 0.75;
+    let max_spool = ((win.h as f32 * 0.43).min(win.w as f32 * 0.21)).max(6.0);
+    let hub_r = (max_spool * 0.50).max(5.0);
+    let spool_span = (max_spool - hub_r - 2.0).max(1.0);
+    let left_spool_r = hub_r + 2.0 + spool_span * (1.0 - progress * 0.76);
+    let right_spool_r = hub_r + 2.0 + spool_span * (0.24 + progress * 0.76);
+
+    let tape_col = if palette.light {
+        mixed_towards(palette.bg[2], BLACK, 0.55)
+    } else {
+        mixed_towards(palette.bg[1], palette.ink[0], 0.35)
     };
-    draw_art_square(canvas, label, source);
+    canvas.disc(left_rx, reel_y, left_spool_r, opaque(tape_col));
+    canvas.ring(left_rx, reel_y, left_spool_r, left_spool_r - 1.2, ink(0));
+    canvas.disc(right_rx, reel_y, right_spool_r, opaque(tape_col));
+    canvas.ring(right_rx, reel_y, right_spool_r, right_spool_r - 1.2, ink(0));
+
+    // Moving tape ribbon ticks across bottom of window.
+    let ribbon_y = (reel_y + hub_r * 0.55).round() as i32;
+    let rx0 = left_rx.round() as i32;
+    let rx1 = right_rx.round() as i32;
+    if rx1 > rx0 {
+        canvas.rect(Rect::new(rx0, ribbon_y, rx1 - rx0, 2), ink(0));
+        let off = ((m.record_angle * 14.0).rem_euclid(10.0)).round() as i32;
+        let mut tx = rx0 + off;
+        while tx < rx1 - 3 {
+            canvas.rect(Rect::new(tx, ribbon_y, 4, 2), opaque(palette.accent));
+            tx += 10;
+        }
+    }
+    // Center progress scale ticks in tape window.
+    for i in -2..=2 {
+        let tick_h = if i == 0 { 6 } else { 4 };
+        canvas.rect(
+            Rect::new(cx.round() as i32 + i * 8, win.y + 4, 2, tick_h),
+            ink(1),
+        );
+    }
+
+    // Two 6-tooth spinning pixel cassette hubs.
+    for (idx, rx) in [left_rx, right_rx].into_iter().enumerate() {
+        canvas.disc(rx, reel_y, hub_r, ink(3));
+        canvas.disc(rx, reel_y, (hub_r - 3.5).max(2.0), opaque(palette.well));
+        let a0 = m.record_angle * if idx == 0 { 1.0 } else { 1.18 };
+        for t in 0..6 {
+            let a = a0 + (t as f32 / 6.0) * std::f32::consts::TAU;
+            let tx = (rx + a.cos() * (hub_r - 2.0)).round() as i32;
+            let ty = (reel_y + a.sin() * (hub_r - 2.0)).round() as i32;
+            let col = if t == 0 {
+                opaque(palette.accent)
+            } else {
+                bg(1)
+            };
+            canvas.rect(Rect::new(tx - 1, ty - 1, 3, 3), col);
+        }
+    }
+
+    // Bottom trapezoid pinch-roller bridge with illuminated play head.
+    let trap_w = (cw * 58 / 100).max(24);
+    let trap_x = (cx - trap_w as f32 * 0.5).round() as i32;
+    let trap_y = shell.bottom() - trap_h - 2;
+    let trap = Rect::new(trap_x, trap_y, trap_w, trap_h);
+    canvas.rect(trap, bg(1));
+    canvas.frame(trap, ink(1));
+    if trap_w > 48 {
+        canvas.rect(
+            Rect::new(trap.x + 12, trap.y + 4, 5, 5),
+            opaque(palette.well),
+        );
+        canvas.rect(
+            Rect::new(trap.right() - 17, trap.y + 4, 5, 5),
+            opaque(palette.well),
+        );
+    }
+    let head_w = (trap_w / 4).clamp(12, 24);
+    let head_col = if m.is_playing() && m.has_track() {
+        opaque(palette.accent)
+    } else {
+        opaque(palette.well)
+    };
+    canvas.rect(
+        Rect::new(
+            cx.round() as i32 - head_w / 2,
+            trap.y + 3,
+            head_w,
+            (trap_h - 6).max(3),
+        ),
+        head_col,
+    );
+}
+
+/// 12" Metallic Optical LaserDisc: gleaming platter, dual spinning prismatic
+/// rainbow wedges, animated red laser-pickup sled tracking radially with track
+/// progress, `LD · CLV` rim etching, and static chrome-framed Album Art.
+#[allow(clippy::too_many_arguments)]
+fn draw_laserdisc(
+    m: &Model,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    progress: f32,
+    now: Instant,
+) {
+    if m.is_playing() && m.has_track() && m.beat_pulse > 0.25 {
+        let alpha = (m.beat_pulse * 185.0).clamp(0.0, 210.0) as u8;
+        canvas.ring_alpha(cx, cy, r + 5.0, r + 2.5, palette.status[3].bright, alpha);
+    }
+
+    let rim = if palette.light {
+        mixed_towards(palette.ink[1], WHITE, 0.35)
+    } else {
+        mixed_towards(palette.ink[2], WHITE, 0.14)
+    };
+    let base = if palette.light {
+        mixed_towards(palette.bg[3], WHITE, 0.45)
+    } else {
+        mixed_towards(palette.bg[3], palette.ink[2], 0.50)
+    };
+    canvas.disc(cx, cy, r + 2.0, opaque(rim));
+    canvas.disc(cx, cy, r, opaque(base));
+
+    let art_side = ((r * 0.76).floor() as i32 & !1).max(12);
+    let inner_ring = (art_side as f32 * 0.74).ceil();
+
+    // Spinning opposite prismatic rainbow flares strictly outside Album Art.
+    let rainbow = [
+        palette.status[3].bright, // cyan
+        palette.status[5].bright, // magenta
+        palette.status[1].bright, // gold
+        palette.status[4].bright, // blue
+    ];
+    let flare_alpha = if palette.light { 92 } else { 108 };
+    let glint_alpha = if palette.light { 122 } else { 88 };
+    for side in 0..2 {
+        let base_a = m.record_angle + side as f32 * std::f32::consts::PI;
+        for (i, col) in rainbow.into_iter().enumerate() {
+            let a0 = base_a - 0.55 + i as f32 * 0.26;
+            canvas.ring_sector_alpha(cx, cy, r - 2.0, inner_ring, a0, a0 + 0.24, col, flare_alpha);
+        }
+        canvas.ring_sector_alpha(
+            cx,
+            cy,
+            r - 2.0,
+            inner_ring,
+            base_a - 0.08,
+            base_a + 0.08,
+            WHITE,
+            glint_alpha,
+        );
+    }
+
+    // Fine optical concentric track lines + outer clamp ring.
+    let mut gr = inner_ring + 4.0;
+    while gr < r - 4.0 {
+        canvas.ring_alpha(cx, cy, gr + 1.0, gr, palette.well, 70);
+        gr += 7.0;
+    }
+    canvas.ring_alpha(cx, cy, r - 1.5, r - 3.5, palette.accent, 168);
+
+    // Animated red pixel laser-pickup sled along lower-right diagonal.
+    if r - inner_ring > 18.0 {
+        let sled_a = 0.62f32;
+        let r_min = inner_ring + 9.0;
+        let r_max = r - 9.0;
+        let sx1 = (cx + sled_a.cos() * r_min).round() as i32;
+        let sy1 = (cy + sled_a.sin() * r_min).round() as i32;
+        let sx2 = (cx + sled_a.cos() * r_max).round() as i32;
+        let sy2 = (cy + sled_a.sin() * r_max).round() as i32;
+        canvas.thick_line(sx1, sy1, sx2, sy2, 2, opaque(palette.well));
+        canvas.thick_line(sx1, sy1, sx2, sy2, 0, opaque(palette.ink[1]));
+
+        let laser_r = r_min + (r_max - r_min) * progress;
+        let lx = (cx + sled_a.cos() * laser_r).round() as i32;
+        let ly = (cy + sled_a.sin() * laser_r).round() as i32;
+        let head = Rect::new(lx - 4, ly - 4, 9, 9);
+        canvas.rect(head, opaque(palette.bg[1]));
+        canvas.frame(head, opaque(palette.ink[2]));
+        let pulse_on = m.is_playing()
+            && m.has_track()
+            && ((now.duration_since(*START).as_millis() / 120).is_multiple_of(2)
+                || m.beat_pulse > 0.2);
+        let diode = if pulse_on {
+            opaque(palette.status[0].bright)
+        } else {
+            opaque(palette.ink[0])
+        };
+        canvas.rect(Rect::new(lx - 2, ly - 2, 4, 4), diode);
+    }
+
+    // Crisp `LD · CLV` rim etching above the cover (clear of Album Art).
+    if r >= 70.0 {
+        line(
+            text,
+            canvas,
+            "LD · CLV",
+            st(9, Weight::SemiBold, opaque(palette.well), Align::Center),
+            Rect::new(
+                (cx - 36.0).round() as i32,
+                (cy - r + 7.0).round() as i32,
+                72,
+                13,
+            ),
+            now,
+        );
+    }
+
+    let ax = (cx - art_side as f32 * 0.5).round() as i32;
+    let ay = (cy - art_side as f32 * 0.5).round() as i32;
+    let cover = Rect::new(ax, ay, art_side, art_side);
+    let border = Rect::new(cover.x - 3, cover.y - 3, cover.w + 6, cover.h + 6);
+    canvas.rect(border, opaque(palette.well));
+    canvas.frame(border, opaque(WHITE));
+    draw_media_art(m, canvas, palette, cover);
+}
+
+/// Compact Disc inside a Recessed Top-Loader Pixel Jewel Tray:
+/// corner retainer clips, brisk spinning icy holographic sheen, blinking green
+/// read LED, `CD` badge, and static square Album Art.
+#[allow(clippy::too_many_arguments)]
+fn draw_cd(
+    m: &Model,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    now: Instant,
+) {
+    let ink = |i: usize| opaque(palette.ink[i]);
+    let bg = |i: usize| opaque(palette.bg[i]);
+    let tray_side = (r * 2.02).round() as i32;
+    let tx = (cx - tray_side as f32 * 0.5).round() as i32;
+    let ty = (cy - tray_side as f32 * 0.5).round() as i32;
+    let tray = Rect::new(tx, ty, tray_side, tray_side);
+
+    canvas.rect(tray.translate(3, 3), opaque(palette.well));
+    canvas.chamfer_rect(tray, 4, bg(0), ink(2), opaque(palette.well));
+    canvas.thick_frame(tray.inset(2), 2, ink(1));
+
+    // Four molded corner disc-retainer clips.
+    let c = bg(3);
+    canvas.rect(Rect::new(tx + 6, ty + 6, 12, 4), c);
+    canvas.rect(Rect::new(tx + 6, ty + 6, 4, 12), c);
+    canvas.rect(Rect::new(tray.right() - 18, ty + 6, 12, 4), c);
+    canvas.rect(Rect::new(tray.right() - 10, ty + 6, 4, 12), c);
+    canvas.rect(Rect::new(tx + 6, tray.bottom() - 10, 12, 4), c);
+    canvas.rect(Rect::new(tx + 6, tray.bottom() - 18, 4, 12), c);
+    canvas.rect(Rect::new(tray.right() - 18, tray.bottom() - 10, 12, 4), c);
+    canvas.rect(Rect::new(tray.right() - 10, tray.bottom() - 18, 4, 12), c);
+
+    // Compact Disc platter inside tray.
+    let cd_r = (r * 0.86).max(8.0);
+    let cd_silver = if palette.light {
+        mixed_towards(palette.bg[2], WHITE, 0.70)
+    } else {
+        mixed_towards(palette.ink[2], palette.status[3].bright, 0.16)
+    };
+    canvas.ring_alpha(cx, cy, cd_r + 2.0, cd_r, WHITE, 140);
+    canvas.disc(cx, cy, cd_r, opaque(cd_silver));
+
+    let art_side = ((cd_r * 0.78).floor() as i32 & !1).max(10);
+    let inner_r = (art_side as f32 * 0.74).ceil();
+
+    // Brisk icy cyan/white/magenta holographic shimmer wedges.
+    let sheen = [
+        palette.status[3].bright,
+        WHITE,
+        palette.status[5].bright,
+        palette.accent,
+    ];
+    let sheen_alpha = if palette.light { 88 } else { 112 };
+    for side in 0..2 {
+        let a0 = m.record_angle + side as f32 * std::f32::consts::PI;
+        for (i, col) in sheen.into_iter().enumerate() {
+            let start = a0 - 0.42 + i as f32 * 0.22;
+            canvas.ring_sector_alpha(
+                cx,
+                cy,
+                cd_r - 1.0,
+                inner_r,
+                start,
+                start + 0.22,
+                col,
+                sheen_alpha,
+            );
+        }
+    }
+
+    canvas.ring_alpha(cx, cy, cd_r, cd_r - 1.5, palette.ink[3], 180);
+    let mid_r = (cd_r + inner_r) * 0.5;
+    canvas.ring_alpha(cx, cy, mid_r + 1.0, mid_r, WHITE, 72);
+
+    // Blinking green read LED (bottom-left) + crisp `CD` badge (bottom-right).
+    let blink = m.is_playing()
+        && m.has_track()
+        && (now.duration_since(*START).as_millis() / 260).is_multiple_of(2);
+    let led_col = if blink {
+        opaque(palette.status[2].bright)
+    } else {
+        ink(0)
+    };
+    canvas.rect(Rect::new(tx + 10, tray.bottom() - 16, 6, 6), led_col);
+    if tray_side >= 100 {
+        line(
+            text,
+            canvas,
+            "CD",
+            st(9, Weight::SemiBold, ink(1), Align::Right),
+            Rect::new(tray.right() - 32, tray.bottom() - 20, 24, 14),
+            now,
+        );
+    }
+
+    let ax = (cx - art_side as f32 * 0.5).round() as i32;
+    let ay = (cy - art_side as f32 * 0.5).round() as i32;
+    let cover = Rect::new(ax, ay, art_side, art_side);
+    canvas.rect(
+        Rect::new(cover.x - 2, cover.y - 2, cover.w + 4, cover.h + 4),
+        opaque(palette.well),
+    );
+    draw_media_art(m, canvas, palette, cover);
+}
+
+/// Celebratory 16-bit pixel confetti burst rendered on Level Up.
+fn draw_particles(m: &Model, l: &Layout, canvas: &mut Canvas, palette: &Palette) {
+    for p in &m.particles {
+        let px = (p.x * l.grid_w as f32).round() as i32;
+        let py = (p.y * l.grid_h as f32).round() as i32;
+        let col = palette.status[p.color_idx % 6].bright;
+        canvas.rect(Rect::new(px, py, p.size, p.size), opaque(col));
+    }
 }
 
 /// Paint Album Art into its square box at nearest Pixel Canvas grid scale,
@@ -594,35 +1361,10 @@ fn screen_button(
     hit: Hit,
     label: &str,
     m: &Model,
-    palette: &crate::palette::Palette,
+    palette: &Palette,
     enabled: bool,
 ) {
-    if r.w <= 0 || r.h <= 0 || label.is_empty() {
-        return;
-    }
-    let pressed = m.pressed == Some(hit);
-    let hovered = m.hover == Some(hit);
-    let face = if pressed || hovered {
-        palette.bg[2]
-    } else {
-        palette.bg[1]
-    };
-    bevel(
-        canvas,
-        r,
-        opaque(face),
-        opaque(palette.bg[3]),
-        opaque(palette.ink[0]),
-    );
-    let px = (r.h / 2).clamp(8, 12) as u32;
-    let shaped = label_shaped(text, label, px);
-    let x = r.x + (r.w - shaped.width) / 2;
-    let color = opaque(if enabled {
-        palette.ink[3]
-    } else {
-        palette.ink[1]
-    });
-    text.draw(canvas, &shaped, x, Layout::baseline(r, px), color, Some(r));
+    arcade_text_button(text, canvas, r, hit, label, m, palette, enabled, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -633,36 +1375,76 @@ fn screen_toggle(
     hit: Hit,
     label: &str,
     m: &Model,
-    palette: &crate::palette::Palette,
+    palette: &Palette,
     on: bool,
 ) {
+    arcade_text_button(text, canvas, r, hit, label, m, palette, true, on);
+}
+
+/// Chunky 16-bit arcade text button with hard pixel drop shadow, crisp 2px
+/// outline and top specular highlight strip.
+#[allow(clippy::too_many_arguments)]
+fn arcade_text_button(
+    text: &mut Text,
+    canvas: &mut Canvas,
+    r: Rect,
+    hit: Hit,
+    label: &str,
+    m: &Model,
+    palette: &Palette,
+    enabled: bool,
+    active: bool,
+) {
+    if r.w <= 0 || r.h <= 0 || label.is_empty() {
+        return;
+    }
     let pressed = m.pressed == Some(hit);
     let hovered = m.hover == Some(hit);
-    let (face, color) = if on {
-        (palette.accent, palette.accent_ink)
-    } else if pressed || hovered {
-        (palette.bg[2], palette.ink[2])
+    let shadow = if r.h >= 20 { 3 } else { 2 };
+    let (dx, dy) = if pressed { (shadow, shadow) } else { (0, 0) };
+    if !pressed {
+        canvas.rect(r.translate(shadow, shadow), opaque(palette.well));
+    }
+    let face = if active {
+        palette.accent
+    } else if hovered {
+        palette.bg[3]
     } else {
-        (palette.bg[1], palette.ink[1])
+        palette.bg[2]
     };
-    bevel(
-        canvas,
-        r,
-        opaque(face),
-        opaque(palette.bg[3]),
-        opaque(palette.ink[0]),
-    );
-    let px = (r.h / 2).clamp(8, 12) as u32;
+    let border = if active || hovered {
+        palette.ink[3]
+    } else {
+        palette.ink[1]
+    };
+    let fg = if !enabled {
+        palette.ink[1]
+    } else if active {
+        palette.accent_ink
+    } else {
+        palette.ink[3]
+    };
+    let body = r.translate(dx, dy);
+    canvas.rect(body, opaque(face));
+    let bw = if body.h >= 16 { 2 } else { 1 };
+    canvas.thick_frame(body, bw, opaque(border));
+    if body.w > 6 && body.h >= 14 {
+        let shine = mixed_towards(face, WHITE, 0.28);
+        canvas.rect(
+            Rect::new(
+                body.x + bw + 1,
+                body.y + bw,
+                body.w - 2 * bw - 2,
+                2.min(body.h / 4).max(1),
+            ),
+            opaque(shine),
+        );
+    }
+    let px = (body.h * 48 / 100).clamp(8, 13) as u32;
     let shaped = label_shaped(text, label, px);
-    let x = r.x + (r.w - shaped.width) / 2;
-    text.draw(
-        canvas,
-        &shaped,
-        x,
-        Layout::baseline(r, px),
-        opaque(color),
-        Some(r),
-    );
+    let x = body.x + (body.w - shaped.width) / 2;
+    let baseline = body.y + (body.h + (px as i32 * 3 / 4)) / 2;
+    text.draw(canvas, &shaped, x, baseline, opaque(fg), Some(body));
 }
 
 fn hit_label(hit: Hit) -> &'static str {
@@ -673,6 +1455,8 @@ fn hit_label(hit: Hit) -> &'static str {
         Hit::Shuffle => "SHUFFLE",
         Hit::Repeat => "REPEAT",
         Hit::Hp => "",
+        Hit::MediaFormat(fmt) => fmt.short_label(),
+        Hit::MediaCycle => "MEDIA",
         Hit::SignIn => "SIGN IN",
         Hit::Logout => "LOGOUT",
         Hit::Pair => "PAIR",
@@ -793,6 +1577,8 @@ fn action_enabled(m: &Model, hit: Hit) -> bool {
         | Hit::Shuffle
         | Hit::Repeat
         | Hit::Hp
+        | Hit::MediaFormat(_)
+        | Hit::MediaCycle
         | Hit::Key(_)
         | Hit::Backspace
         | Hit::Submit
@@ -1109,6 +1895,7 @@ fn draw_screen(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Align {
     Left,
+    Center,
     Right,
 }
 
@@ -1130,8 +1917,8 @@ fn st(px: u32, weight: Weight, color: Rgba, align: Align) -> Style {
     }
 }
 
-/// One line of text in its box: right-aligned, or left-aligned and marquee-
-/// scrolling when it is too wide.
+/// One line of text in its box: left, centered or right-aligned, with smooth
+/// marquee scrolling when left-aligned or centered text is wider than its box.
 fn line(text: &mut Text, canvas: &mut Canvas, s: &str, style: Style, box_: Rect, now: Instant) {
     let Style {
         px,
@@ -1139,7 +1926,7 @@ fn line(text: &mut Text, canvas: &mut Canvas, s: &str, style: Style, box_: Rect,
         color,
         align,
     } = style;
-    if s.is_empty() {
+    if s.is_empty() || box_.w <= 0 || box_.h <= 0 {
         return;
     }
     let shaped = text.line(s, px, weight);
@@ -1147,6 +1934,7 @@ fn line(text: &mut Text, canvas: &mut Canvas, s: &str, style: Style, box_: Rect,
     let x = if w <= bw || align == Align::Right {
         match align {
             Align::Left => box_.x,
+            Align::Center => box_.x + (bw - w) / 2,
             Align::Right => box_.right() - w,
         }
     } else {
@@ -1165,34 +1953,6 @@ fn line(text: &mut Text, canvas: &mut Canvas, s: &str, style: Style, box_: Rect,
     );
 }
 
-/// The four colours of a segmented bar.
-#[derive(Clone, Copy)]
-struct BarColors {
-    fill: Rgba,
-    frame: Rgba,
-    track: Rgba,
-    notch: Rgba,
-}
-
-fn bar(canvas: &mut Canvas, r: Rect, fraction: f64, colors: BarColors, segment: i32) {
-    let BarColors {
-        fill,
-        frame,
-        track,
-        notch,
-    } = colors;
-    canvas.rect(r, frame);
-    let inner = r.inset(1);
-    canvas.rect(inner, track);
-    canvas.rect(Layout::bar_fill(r, fraction as f32, 2), fill);
-    let segment = segment.max(2);
-    let mut x = inner.x + segment;
-    while x < inner.right() {
-        canvas.vline(x, inner.y, inner.bottom() - 1, notch);
-        x += segment;
-    }
-}
-
 /// How a button or toggle looks under the finger and pointer.
 #[derive(Clone, Copy)]
 struct Look {
@@ -1201,87 +1961,66 @@ struct Look {
     enabled: bool,
 }
 
-fn button(
+/// Chunky 16-bit arcade icon button with hard pixel drop shadow, 2px crisp
+/// outline, top specular strip, and accent fill when active.
+fn arcade_icon_button(
     canvas: &mut Canvas,
     r: Rect,
     icon: &Mask,
     icon_scale: i32,
-    palette: &crate::palette::Palette,
+    palette: &Palette,
     look: Look,
+    accent_fill: bool,
 ) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
     let Look {
         pressed,
         hovered,
         enabled,
     } = look;
-    let face = if pressed || hovered {
-        palette.bg[2]
+    let shadow = if r.h >= 24 { 3 } else { 2 };
+    let (dx, dy) = if pressed { (shadow, shadow) } else { (0, 0) };
+    if !pressed {
+        canvas.rect(r.translate(shadow, shadow), opaque(palette.well));
+    }
+    let face = if accent_fill {
+        palette.accent
+    } else if hovered {
+        palette.bg[3]
     } else {
-        palette.bg[1]
+        palette.bg[2]
     };
-    let light = palette.bg[3];
-    let dark = palette.ink[0];
-    let icon_color = if enabled {
+    let border = if accent_fill || hovered {
         palette.ink[3]
     } else {
         palette.ink[1]
     };
-    bevel(canvas, r, opaque(face), opaque(light), opaque(dark));
-    let size = 16 * icon_scale;
-    let nudge = i32::from(pressed);
-    let scaled = icon.scaled(icon_scale);
-    canvas.mask(
-        &scaled,
-        r.x + (r.w - size) / 2 + nudge,
-        r.y + (r.h - size) / 2 + nudge,
-        None,
-        opaque(icon_color),
-    );
-}
-
-/// A small toggle: the same button with an accent face while on.
-fn toggle(
-    canvas: &mut Canvas,
-    r: Rect,
-    icon: &Mask,
-    icon_scale: i32,
-    palette: &crate::palette::Palette,
-    look: Look,
-    on: bool,
-) {
-    let Look {
-        pressed,
-        hovered,
-        enabled,
-    } = look;
-    let (face, icon_color) = if !enabled {
-        if pressed || hovered {
-            (palette.bg[2], palette.ink[1])
-        } else {
-            (palette.bg[1], palette.ink[1])
-        }
-    } else if on {
-        (palette.accent, palette.accent_ink)
-    } else if hovered {
-        (palette.bg[2], palette.ink[2])
+    let icon_color = if !enabled {
+        palette.ink[1]
+    } else if accent_fill {
+        palette.accent_ink
     } else {
-        (palette.bg[1], palette.ink[1])
+        palette.ink[3]
     };
-    bevel(
-        canvas,
-        r,
-        opaque(face),
-        opaque(palette.bg[3]),
-        opaque(palette.ink[0]),
-    );
+    let body = r.translate(dx, dy);
+    canvas.rect(body, opaque(face));
+    canvas.thick_frame(body, 2, opaque(border));
+    if body.w > 6 && body.h >= 14 {
+        let shine = mixed_towards(face, WHITE, 0.28);
+        canvas.rect(
+            Rect::new(body.x + 3, body.y + 2, body.w - 6, 2),
+            opaque(shine),
+        );
+    }
     let size = 16 * icon_scale;
-    let nudge = i32::from(pressed);
     let scaled = icon.scaled(icon_scale);
     canvas.mask(
         &scaled,
-        r.x + (r.w - size) / 2 + nudge,
-        r.y + (r.h - size) / 2 + nudge,
-        None,
+        body.x + (body.w - size) / 2,
+        body.y + (body.h - size) / 2,
+        Some(body),
         opaque(icon_color),
     );
 }
@@ -1295,32 +2034,136 @@ fn bevel(canvas: &mut Canvas, r: Rect, face: Rgba, light: Rgba, dark: Rgba) {
     canvas.rect(Rect::new(r.right() - b, r.y, b, r.h), dark);
 }
 
-/// Segmented bars with peak caps, in accent and ink.
-fn visualizer(m: &Model, l: &Layout, canvas: &mut Canvas, palette: &crate::palette::Palette) {
+/// Full-height 16-bit RPG mirror-reflection Spectrum Analyzer:
+/// beat-reactive RPG frame, dithered header bar, 3-band colour-graded bars
+/// with gravity peak caps, glowing horizon line, and dimmed mirror reflection.
+fn visualizer(
+    m: &Model,
+    l: &Layout,
+    text: &mut Text,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    now: Instant,
+) {
     let v = l.viz;
-    canvas.rect(v, opaque(palette.bg[1]));
+    if v.w < 12 || v.h < 12 {
+        return;
+    }
+    let outer = if m.is_playing() && m.beat_pulse > 0.52 {
+        opaque(palette.accent)
+    } else {
+        opaque(palette.ink[2])
+    };
+    canvas.rpg_frame(
+        v,
+        opaque(palette.well),
+        outer,
+        opaque(palette.bg[0]),
+        opaque(palette.bg[3]),
+    );
+
+    // Dithered top header strip inside the RPG frame when tall enough.
+    let show_hdr = v.h >= 68;
+    let hdr_h = if show_hdr {
+        (v.h / 11).clamp(14, 20)
+    } else {
+        0
+    };
+    if show_hdr {
+        let hdr = Rect::new(v.x + 6, v.y + 6, (v.w - 12).max(1), hdr_h);
+        canvas.dither(hdr, opaque(palette.bg[1]), opaque(palette.bg[2]));
+        let hdr_px = (hdr_h - 4).clamp(8, 12) as u32;
+        line(
+            text,
+            canvas,
+            "STEREO SPECTRUM",
+            st(
+                hdr_px,
+                Weight::SemiBold,
+                opaque(palette.ink[3]),
+                Align::Left,
+            ),
+            Rect::new(hdr.x + 6, hdr.y, (hdr.w - 72).max(1), hdr.h),
+            now,
+        );
+        let badge = if m.is_playing() && m.has_track() {
+            m.media.short_label()
+        } else {
+            "IDLE"
+        };
+        line(
+            text,
+            canvas,
+            badge,
+            st(
+                hdr_px,
+                Weight::SemiBold,
+                opaque(palette.accent),
+                Align::Right,
+            ),
+            Rect::new(hdr.right() - 62, hdr.y, 56, hdr.h),
+            now,
+        );
+    }
+
     let n = crate::audio::BANDS as i32;
-    let pitch = (v.w / n).max(2);
+    let pad_x = (v.w / 32).clamp(6, 14);
+    let top_y = v.y + 6 + hdr_h + 4;
+    let bot_y = v.bottom() - 8;
+    if bot_y <= top_y + 4 {
+        return;
+    }
+    let total_h = bot_y - top_y;
+    let horizon_y = top_y + (total_h * 72 / 100);
+    let up_h = (horizon_y - top_y - 4).max(4);
+    let down_h = (bot_y - horizon_y - 2).max(2);
+
+    let avail_w = (v.w - 2 * pad_x).max(n);
+    let pitch = (avail_w / n).max(2);
     let gap = (pitch / 4).max(1);
-    let width = pitch - gap;
+    let bar_w = (pitch - gap).max(1);
     let x0 = v.x + (v.w - pitch * n) / 2;
-    let inner_h = v.h - 4;
-    let cell = pitch.max(2);
+
+    // Glowing horizon baseline.
+    canvas.rect_alpha(
+        Rect::new(v.x + 8, horizon_y, (v.w - 16).max(1), 2),
+        palette.accent,
+        140,
+    );
+
+    let cell = (up_h / 16).clamp(3, 8);
+    let step = cell + 1;
     for i in 0..n {
         let x = x0 + i * pitch;
-        let h = ((m.viz[i as usize] * inner_h as f32).round() as i32)
-            .max(i32::from(m.viz[i as usize] > 0.02));
-        let mut top = v.bottom() - 2;
-        while top > v.bottom() - 2 - h {
-            let c = cell.min(top - (v.bottom() - 2 - h));
-            canvas.rect(Rect::new(x, top - c, width, c), opaque(palette.accent));
-            top -= cell + 1;
+        let val = m.viz[i as usize];
+        let h = ((val * up_h as f32).round() as i32).max(i32::from(val > 0.02));
+        let mut y = horizon_y - 2;
+        while y > horizon_y - 2 - h {
+            let frac = (horizon_y - y) as f32 / up_h as f32;
+            let col = if frac > 0.76 {
+                palette.status[5].bright
+            } else if frac > 0.48 {
+                palette.status[3].bright
+            } else {
+                palette.accent
+            };
+            let ch = cell.min(y - (horizon_y - 2 - h)).max(1);
+            canvas.rect(Rect::new(x, y - ch, bar_w, ch), opaque(col));
+            y -= step;
         }
-        if m.peaks[i as usize] > 0.02 {
-            let ph = (m.peaks[i as usize] * inner_h as f32).round() as i32 + 2;
-            canvas.rect(
-                Rect::new(x, v.bottom() - 2 - ph, width, 2),
-                opaque(palette.ink[3]),
+        // Sparkling gravity peak cap.
+        let peak = m.peaks[i as usize];
+        if peak > 0.03 {
+            let py = (horizon_y - 2 - (peak * up_h as f32).round() as i32 - 3).max(top_y);
+            canvas.rect(Rect::new(x, py, bar_w, 3.min(up_h)), opaque(palette.ink[3]));
+        }
+        // Dimmed inverted mirror reflection below horizon.
+        let rh = (val * down_h as f32 * 0.85).round() as i32;
+        if rh > 1 {
+            canvas.rect_alpha(
+                Rect::new(x, horizon_y + 3, bar_w, rh.min(down_h)),
+                palette.accent,
+                66,
             );
         }
     }

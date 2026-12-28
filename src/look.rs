@@ -15,7 +15,7 @@ use crate::canvas::Canvas;
 use crate::clock;
 use crate::draw;
 use crate::layout::Layout;
-use crate::model::{Model, Screen, SetupStep};
+use crate::model::{MediaFormat, Model, Screen, SetupStep};
 use crate::mpris::{Caps, Snapshot, Status as Playback, Track};
 use crate::palette;
 use crate::status::Status;
@@ -26,6 +26,9 @@ use crate::theme::{self, ThemeColors};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fixture {
     Playing,
+    Cassette,
+    LaserDisc,
+    Cd,
     Paused,
     Idle,
     Notice,
@@ -126,6 +129,12 @@ pub fn fixture_model(
         fixture,
         Fixture::SetupApp | Fixture::SetupClientId | Fixture::SetupSoloistKey | Fixture::SignIn
     );
+    m.media = match fixture {
+        Fixture::Cassette => MediaFormat::Cassette,
+        Fixture::LaserDisc => MediaFormat::LaserDisc,
+        Fixture::Cd => MediaFormat::Cd,
+        _ => MediaFormat::Vinyl,
+    };
     m.screen = match fixture {
         Fixture::Idle => Screen::Idle,
         Fixture::SetupApp => Screen::Setup(SetupStep::SpotifyApp),
@@ -185,12 +194,18 @@ pub fn fixture_model(
                     can_shuffle: true,
                     can_repeat: true,
                 },
-                shuffle: if fixture == Fixture::Playing {
+                shuffle: if matches!(
+                    fixture,
+                    Fixture::Playing | Fixture::Cassette | Fixture::LaserDisc | Fixture::Cd
+                ) {
                     Some(true)
                 } else {
                     None
                 },
-                loop_status: if fixture == Fixture::Playing {
+                loop_status: if matches!(
+                    fixture,
+                    Fixture::Playing | Fixture::Cassette | Fixture::LaserDisc | Fixture::Cd
+                ) {
                     Some("Track".into())
                 } else {
                     None

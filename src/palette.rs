@@ -40,6 +40,12 @@ pub struct Palette {
     pub accent_ink: [u8; 3],
     /// Red, Yellow, Green, Cyan, Blue, Magenta, in that order.
     pub status: [StatusColour; 6],
+    /// Recessed display well and pixel drop-shadow colour, derived from `bg[0]`.
+    pub well: [u8; 3],
+    /// Subtle accent-tinted surface for active highlights and step indicators.
+    pub accent_tint: [u8; 3],
+    /// Crisp specular top-edge highlight for tactile pixel surfaces.
+    pub bevel_hi: [u8; 3],
     /// Whether the Theme is light.
     pub light: bool,
 }
@@ -120,14 +126,30 @@ pub fn derive(theme: &ThemeColors) -> Palette {
     ];
     let status = status_keys.map(|(normal_key, bright_key)| {
         let mut normal = get(normal_key).unwrap_or(accent);
-        let bright = mix_until(get(bright_key).unwrap_or(accent), extreme, |c| {
-            contrast(c, bg[0]) >= ACCENT_MINIMUM
-        });
+        let bright = mix_until(
+            get(bright_key)
+                .or_else(|| get(normal_key))
+                .unwrap_or(accent),
+            extreme,
+            |c| contrast(c, bg[0]) >= ACCENT_MINIMUM,
+        );
         if contrast(normal, bg[0]) < ACCENT_MINIMUM {
             normal = bright;
         }
         StatusColour { normal, bright }
     });
+
+    let well = if theme.light {
+        mixed_towards(bg[0], BLACK, 0.08)
+    } else {
+        mixed_towards(bg[0], BLACK, 0.48)
+    };
+    let accent_tint = mixed_towards(bg[1], accent, if theme.light { 0.16 } else { 0.24 });
+    let bevel_hi = if theme.light {
+        mixed_towards(bg[0], WHITE, 0.72)
+    } else {
+        mixed_towards(bg[2], WHITE, 0.20)
+    };
 
     Palette {
         bg,
@@ -135,6 +157,9 @@ pub fn derive(theme: &ThemeColors) -> Palette {
         accent,
         accent_ink,
         status,
+        well,
+        accent_tint,
+        bevel_hi,
         light: theme.light,
     }
 }
@@ -176,6 +201,9 @@ impl Palette {
             normal: scaled(s.normal),
             bright: scaled(s.bright),
         });
+        dimmed.well = scaled(dimmed.well);
+        dimmed.accent_tint = scaled(dimmed.accent_tint);
+        dimmed.bevel_hi = scaled(dimmed.bevel_hi);
         dimmed
     }
 }
@@ -193,7 +221,7 @@ fn to_srgb(c: Oklab) -> [u8; 3] {
 }
 
 /// Mix `c` towards `extreme` by `factor` (0..1) in Oklab.
-fn mixed_towards(c: [u8; 3], extreme: [u8; 3], factor: f32) -> [u8; 3] {
+pub fn mixed_towards(c: [u8; 3], extreme: [u8; 3], factor: f32) -> [u8; 3] {
     to_srgb(to_oklab(c).mix(to_oklab(extreme), factor))
 }
 

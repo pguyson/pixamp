@@ -262,6 +262,202 @@ impl Canvas {
         self.set_clipped(x, y, c, None);
     }
 
+    /// Alpha-blend an sRGB colour over one pixel (`alpha` 0..255).
+    pub fn blend_set(&mut self, x: i32, y: i32, c: [u8; 3], alpha: u8) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha == 0 {
+            return;
+        }
+        let i = ((y * self.w + x) * 4) as usize;
+        if alpha == 255 {
+            self.px[i] = c[0];
+            self.px[i + 1] = c[1];
+            self.px[i + 2] = c[2];
+            self.px[i + 3] = 255;
+            return;
+        }
+        let a = u32::from(alpha);
+        let inv = 255 - a;
+        self.px[i] = ((u32::from(c[0]) * a + u32::from(self.px[i]) * inv + 127) / 255) as u8;
+        self.px[i + 1] =
+            ((u32::from(c[1]) * a + u32::from(self.px[i + 1]) * inv + 127) / 255) as u8;
+        self.px[i + 2] =
+            ((u32::from(c[2]) * a + u32::from(self.px[i + 2]) * inv + 127) / 255) as u8;
+        self.px[i + 3] = 255;
+    }
+
+    /// Paint an alpha-blended rectangle, clipped to the Canvas.
+    pub fn rect_alpha(&mut self, r: Rect, c: [u8; 3], alpha: u8) {
+        if alpha == 0 || r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let x1 = r.right().min(self.w);
+        let y1 = r.bottom().min(self.h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_set(x, y, c, alpha);
+            }
+        }
+    }
+
+    /// Paint a crisp `t`-pixel-thick rectangular outline.
+    pub fn thick_frame(&mut self, r: Rect, t: i32, c: Rgba) {
+        let t = t.max(1);
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        self.rect(Rect::new(r.x, r.y, r.w, t.min(r.h)), c);
+        self.rect(Rect::new(r.x, r.bottom() - t.min(r.h), r.w, t.min(r.h)), c);
+        self.rect(Rect::new(r.x, r.y, t.min(r.w), r.h), c);
+        self.rect(Rect::new(r.right() - t.min(r.w), r.y, t.min(r.w), r.h), c);
+    }
+
+    /// Paint a 2x2 pixel checkerboard dither pattern (used for retro HUD chrome,
+    /// never on Album Art).
+    pub fn dither(&mut self, r: Rect, c1: Rgba, c2: Rgba) {
+        let x0 = r.x.max(0);
+        let y0 = r.y.max(0);
+        let x1 = r.right().min(self.w);
+        let y1 = r.bottom().min(self.h);
+        for y in y0..y1 {
+            let row_parity = ((y - r.y) >> 1) & 1;
+            for x in x0..x1 {
+                let col_parity = ((x - r.x) >> 1) & 1;
+                let col = if row_parity == col_parity { c1 } else { c2 };
+                let i = ((y * self.w + x) * 4) as usize;
+                self.px[i..i + 4].copy_from_slice(&col);
+            }
+        }
+    }
+
+    /// Paint a 16-bit RPG double-framed box with notched 2px corners and corner rivets.
+    pub fn rpg_frame(&mut self, r: Rect, fill: Rgba, outer: Rgba, gap: Rgba, inner: Rgba) {
+        if r.w < 12 || r.h < 12 {
+            self.rect(r, fill);
+            self.frame(r, outer);
+            return;
+        }
+        // Notched outer silhouette
+        self.rect(Rect::new(r.x + 2, r.y, r.w - 4, r.h), outer);
+        self.rect(Rect::new(r.x, r.y + 2, r.w, r.h - 4), outer);
+        // Dark gap
+        self.rect(Rect::new(r.x + 3, r.y + 2, r.w - 6, r.h - 4), gap);
+        self.rect(Rect::new(r.x + 2, r.y + 3, r.w - 4, r.h - 6), gap);
+        // Inner border
+        self.rect(Rect::new(r.x + 4, r.y + 3, r.w - 8, r.h - 6), inner);
+        self.rect(Rect::new(r.x + 3, r.y + 4, r.w - 6, r.h - 8), inner);
+        // Fill body
+        self.rect(Rect::new(r.x + 5, r.y + 5, r.w - 10, r.h - 10), fill);
+        // Four 2x2 corner pixel rivets
+        self.rect(Rect::new(r.x + 6, r.y + 6, 2, 2), outer);
+        self.rect(Rect::new(r.right() - 8, r.y + 6, 2, 2), outer);
+        self.rect(Rect::new(r.x + 6, r.bottom() - 8, 2, 2), outer);
+        self.rect(Rect::new(r.right() - 8, r.bottom() - 8, 2, 2), outer);
+    }
+
+    /// Paint a chamfered pixel rectangle (cut corners) with 1px bevel highlights.
+    pub fn chamfer_rect(&mut self, r: Rect, cut: i32, fill: Rgba, hi: Rgba, lo: Rgba) {
+        let c = cut.max(0).min(r.w / 3).min(r.h / 3);
+        self.rect(Rect::new(r.x + c, r.y, r.w - 2 * c, r.h), fill);
+        self.rect(Rect::new(r.x, r.y + c, r.w, r.h - 2 * c), fill);
+        self.rect(Rect::new(r.x + c, r.y, r.w - 2 * c, 1), hi);
+        self.rect(Rect::new(r.x, r.y + c, 1, r.h - 2 * c), hi);
+        self.rect(Rect::new(r.x + c, r.bottom() - 1, r.w - 2 * c, 1), lo);
+        self.rect(Rect::new(r.right() - 1, r.y + c, 1, r.h - 2 * c), lo);
+    }
+
+    /// Paint an alpha-blended ring (used for beat halos and optical shimmer rings).
+    pub fn ring_alpha(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_outer: f32,
+        r_inner: f32,
+        c: [u8; 3],
+        alpha: u8,
+    ) {
+        if alpha == 0 || r_outer <= r_inner {
+            return;
+        }
+        let (x0, x1) = ((cx - r_outer).floor() as i32, (cx + r_outer).ceil() as i32);
+        let (y0, y1) = ((cy - r_outer).floor() as i32, (cy + r_outer).ceil() as i32);
+        let ro2 = r_outer * r_outer;
+        let ri2 = r_inner * r_inner;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d2 = px * px + py * py;
+                if d2 <= ro2 && d2 >= ri2 {
+                    self.blend_set(x, y, c, alpha);
+                }
+            }
+        }
+    }
+
+    /// Paint an alpha-blended angular wedge of a ring between angles `a0` and `a1`
+    /// (in radians, `a1 > a0`), used for LaserDisc and CD holographic reflections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring_sector_alpha(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_outer: f32,
+        r_inner: f32,
+        a0: f32,
+        a1: f32,
+        c: [u8; 3],
+        alpha: u8,
+    ) {
+        if alpha == 0 || r_outer <= r_inner || a1 <= a0 {
+            return;
+        }
+        let span = (a1 - a0).min(std::f32::consts::TAU);
+        let base = a0.rem_euclid(std::f32::consts::TAU);
+        let (x0, x1) = ((cx - r_outer).floor() as i32, (cx + r_outer).ceil() as i32);
+        let (y0, y1) = ((cy - r_outer).floor() as i32, (cy + r_outer).ceil() as i32);
+        let ro2 = r_outer * r_outer;
+        let ri2 = r_inner * r_inner;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d2 = px * px + py * py;
+                if d2 <= ro2 && d2 >= ri2 {
+                    let ang = py.atan2(px).rem_euclid(std::f32::consts::TAU);
+                    let delta = (ang - base).rem_euclid(std::f32::consts::TAU);
+                    if delta <= span {
+                        self.blend_set(x, y, c, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Paint a crisp thick line between `(x0, y0)` and `(x1, y1)` using a square brush of `radius`.
+    pub fn thick_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, c: Rgba) {
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        let size = (radius * 2 + 1).max(1);
+        loop {
+            self.rect(Rect::new(x - radius, y - radius, size, size), c);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
     /// Paint the whole Canvas.
     pub fn fill(&mut self, c: Rgba) {
         for p in self.px.as_chunks_mut::<4>().0 {

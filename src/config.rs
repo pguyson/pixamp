@@ -214,8 +214,29 @@ pub fn load_listening(path: &Path) -> Option<crate::model::Listening> {
     Some(crate::model::Listening { day: day?, seconds })
 }
 
+/// Read the saved MediaFormat from the monitor state file, if present.
+pub fn load_media(path: &Path) -> Option<crate::model::MediaFormat> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("media = ") {
+            return crate::model::MediaFormat::parse(v.trim_matches('"'));
+        }
+    }
+    None
+}
+
 /// Save Listening Time atomically.
 pub fn save_listening(path: &Path, listening: &crate::model::Listening) -> std::io::Result<()> {
+    let media = load_media(path).unwrap_or_default();
+    save_monitor_state(path, listening, media)
+}
+
+/// Save Listening Time and selected MediaFormat atomically.
+pub fn save_monitor_state(
+    path: &Path,
+    listening: &crate::model::Listening,
+    media: crate::model::MediaFormat,
+) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -223,8 +244,10 @@ pub fn save_listening(path: &Path, listening: &crate::model::Listening) -> std::
     std::fs::write(
         &tmp,
         format!(
-            "day = \"{}\"\nseconds = {:.3}\n",
-            listening.day, listening.seconds
+            "day = \"{}\"\nseconds = {:.3}\nmedia = \"{}\"\n",
+            listening.day,
+            listening.seconds,
+            media.as_str()
         ),
     )?;
     std::fs::rename(&tmp, path)
@@ -377,6 +400,13 @@ mod tests {
             seconds: 61.5,
         };
         save_listening(&path, &listening).unwrap();
+        assert_eq!(load_listening(&path), Some(listening.clone()));
+        assert_eq!(load_media(&path), Some(crate::model::MediaFormat::Vinyl));
+        save_monitor_state(&path, &listening, crate::model::MediaFormat::LaserDisc).unwrap();
+        assert_eq!(
+            load_media(&path),
+            Some(crate::model::MediaFormat::LaserDisc)
+        );
         assert_eq!(load_listening(&path), Some(listening));
         assert_eq!(load_listening(&dir.path().join("none.toml")), None);
     }

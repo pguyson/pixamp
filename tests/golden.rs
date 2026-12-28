@@ -10,6 +10,9 @@ use pixamp::theme;
 
 const CASES: &[(&str, (u32, u32), Fixture)] = &[
     ("wide-playing", (2560, 720), Fixture::Playing),
+    ("wide-cassette", (2560, 720), Fixture::Cassette),
+    ("wide-laserdisc", (2560, 720), Fixture::LaserDisc),
+    ("wide-cd", (2560, 720), Fixture::Cd),
     ("wide-idle", (2560, 720), Fixture::Idle),
     ("wide-light", (2560, 720), Fixture::Light),
     ("wide-sign-in", (2560, 720), Fixture::SignIn),

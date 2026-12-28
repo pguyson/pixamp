@@ -32,6 +32,85 @@ const SETUP_TEXT_MAX: usize = 128;
 /// The Record turns at 33 1/3 rpm while the Player plays.
 const RECORD_SPEED: f32 = std::f32::consts::TAU * 200.0 / 360.0;
 
+/// Which physical media deck the Canvas displays around the Album Art.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaFormat {
+    #[default]
+    Vinyl,
+    Cassette,
+    LaserDisc,
+    Cd,
+}
+
+impl MediaFormat {
+    pub const ALL: [MediaFormat; 4] = [
+        MediaFormat::Vinyl,
+        MediaFormat::Cassette,
+        MediaFormat::LaserDisc,
+        MediaFormat::Cd,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            MediaFormat::Vinyl => MediaFormat::Cassette,
+            MediaFormat::Cassette => MediaFormat::LaserDisc,
+            MediaFormat::LaserDisc => MediaFormat::Cd,
+            MediaFormat::Cd => MediaFormat::Vinyl,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            MediaFormat::Vinyl => "VNL",
+            MediaFormat::Cassette => "TAPE",
+            MediaFormat::LaserDisc => "LD",
+            MediaFormat::Cd => "CD",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaFormat::Vinyl => "vinyl",
+            MediaFormat::Cassette => "cassette",
+            MediaFormat::LaserDisc => "laserdisc",
+            MediaFormat::Cd => "cd",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vinyl" | "vnl" => Some(MediaFormat::Vinyl),
+            "cassette" | "tape" => Some(MediaFormat::Cassette),
+            "laserdisc" | "ld" => Some(MediaFormat::LaserDisc),
+            "cd" => Some(MediaFormat::Cd),
+            _ => None,
+        }
+    }
+
+    /// Angular speed in rad/s while playing.
+    pub fn spin_speed(self) -> f32 {
+        match self {
+            MediaFormat::Vinyl => RECORD_SPEED,
+            MediaFormat::Cassette => 2.4,
+            MediaFormat::LaserDisc => 5.6,
+            MediaFormat::Cd => 7.2,
+        }
+    }
+}
+
+/// A 16-bit celebratory pixel particle spawned on Level Up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Particle {
+    /// Position normalized to `0..1` of the Canvas width/height.
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub size: i32,
+    pub color_idx: usize,
+    pub life: f32,
+}
+
 /// Which Canvas the user is looking at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -254,8 +333,23 @@ pub struct Model {
     pub hover: Option<Hit>,
     pub record_angle: f32,
     record_speed: f32,
+    /// Selected physical media deck format (Vinyl, Cassette, LaserDisc, CD).
+    pub media: MediaFormat,
+    /// 0..1 snappy eject/load bounce animation on media switch.
+    pub media_anim: f32,
+    /// 0..1 slide-in animation on track change.
+    pub track_anim: f32,
+    /// 0..1 low-frequency bass pulse for beat-reactive accents.
+    pub beat_pulse: f32,
+    /// Smooth brightness multiplier (1.0 live -> 0.2 dimmed).
+    pub dim_factor: f32,
+    /// 0..1 shimmer flash after reaching a new Level.
+    pub xp_flash: f32,
+    /// Active pixel confetti particles spawned on Level Up.
+    pub particles: Vec<Particle>,
     pub viz: [f32; BANDS],
     pub peaks: [f32; BANDS],
+    peak_vel: [f32; BANDS],
     pub last_activity: Instant,
     pub clock: Vec<crate::clock::ClockText>,
     /// Extra clocks, already formatted, for example `Bangkok 21:05`.
@@ -327,8 +421,16 @@ impl Model {
             hover: None,
             record_angle: 0.0,
             record_speed: 0.0,
+            media: MediaFormat::Vinyl,
+            media_anim: 1.0,
+            track_anim: 1.0,
+            beat_pulse: 0.0,
+            dim_factor: 1.0,
+            xp_flash: 0.0,
+            particles: Vec::new(),
             viz: [0.0; BANDS],
             peaks: [0.0; BANDS],
+            peak_vel: [0.0; BANDS],
             last_activity: now,
             clock: Vec::new(),
             zones: Vec::new(),
@@ -364,6 +466,54 @@ impl Model {
     /// Whether the Record is still turning (winding down after a pause).
     pub fn spinning(&self) -> bool {
         self.record_speed > 0.01
+    }
+
+    /// Whether any UI transition, particle burst or smooth dim fade is in flight.
+    pub fn has_active_fx(&self, now: Instant) -> bool {
+        let dim_target = if self.state(now) == State::Dimmed {
+            0.2
+        } else {
+            1.0
+        };
+        self.media_anim < 0.999
+            || self.track_anim < 0.999
+            || self.xp_flash > 0.005
+            || !self.particles.is_empty()
+            || (self.dim_factor - dim_target).abs() > 0.005
+            || self.peaks.iter().any(|p| *p > 0.004)
+    }
+
+    /// Switch the active physical media deck with a snappy load/eject bounce.
+    pub fn set_media(&mut self, media: MediaFormat, now: Instant) {
+        self.wake(now);
+        if self.media != media {
+            self.media = media;
+            self.media_anim = 0.0;
+        }
+    }
+
+    /// Cycle through Vinyl -> Cassette -> LaserDisc -> CD.
+    pub fn cycle_media(&mut self, now: Instant) {
+        let next = self.media.next();
+        self.set_media(next, now);
+    }
+
+    fn spawn_level_up_particles(&mut self) {
+        self.xp_flash = 1.0;
+        self.particles.clear();
+        for i in 0..28 {
+            let angle = (i as f32 / 28.0) * std::f32::consts::TAU + (i % 3) as f32 * 0.17;
+            let speed = 0.14 + (i % 5) as f32 * 0.055;
+            self.particles.push(Particle {
+                x: 0.5 + ((i % 7) as f32 - 3.0) * 0.03,
+                y: 0.42,
+                vx: angle.cos() * speed,
+                vy: angle.sin() * speed - 0.28,
+                size: if i % 3 == 0 { 6 } else { 4 },
+                color_idx: i % 6,
+                life: 0.85 + (i % 4) as f32 * 0.18,
+            });
+        }
     }
 
     pub fn has_track(&self) -> bool {
@@ -1358,6 +1508,14 @@ impl Model {
                 }
                 Vec::new()
             }
+            Hit::MediaFormat(format) => {
+                self.set_media(format, now);
+                Vec::new()
+            }
+            Hit::MediaCycle => {
+                self.cycle_media(now);
+                Vec::new()
+            }
             Hit::Prev | Hit::Play | Hit::Next | Hit::Shuffle | Hit::Repeat | Hit::Hp => Vec::new(),
         }
     }
@@ -2114,6 +2272,7 @@ impl Model {
                 if track_changed {
                     self.art = None;
                     self.art_for = None;
+                    self.track_anim = 0.0;
                     self.wake(now);
                 }
                 self.position_us = snapshot.position_us;
@@ -2235,25 +2394,74 @@ impl Model {
             self.listening = Listening::today(0.0);
         }
         let playing = self.is_playing();
+        let level_before = self.listening.level().0;
         if playing {
             self.listening.seconds += f64::from(dt);
         }
-        // The Record spins up and winds down rather than stopping dead.
-        let target = if playing { RECORD_SPEED } else { 0.0 };
-        self.record_speed += (target - self.record_speed) * (dt * 2.5).min(1.0);
+        if self.listening.level().0 > level_before {
+            self.spawn_level_up_particles();
+        }
+        // Smooth transitions for dim, media switch, track slide-in and XP flash.
+        let dim_target = if self.state(now) == State::Dimmed {
+            0.2
+        } else {
+            1.0
+        };
+        self.dim_factor += (dim_target - self.dim_factor) * (dt * 8.0).min(1.0);
+        if (self.dim_factor - dim_target).abs() < 0.002 {
+            self.dim_factor = dim_target;
+        }
+        self.media_anim = (self.media_anim + dt * 5.5).min(1.0);
+        self.track_anim = (self.track_anim + dt * 4.5).min(1.0);
+        self.xp_flash = (self.xp_flash - dt * 1.4).max(0.0);
+
+        // The media deck spins up and winds down rather than stopping dead.
+        let target = if playing {
+            self.media.spin_speed()
+        } else {
+            0.0
+        };
+        let accel = if playing { 4.2 } else { 2.5 };
+        self.record_speed += (target - self.record_speed) * (dt * accel).min(1.0);
         self.record_angle = (self.record_angle + self.record_speed * dt) % std::f32::consts::TAU;
-        // Bars jump up fast and fall slowly; peak caps fall slower still.
+
+        // Bars jump up fast and fall smoothly; peak caps fall with gravity.
+        let mut bass_sum = 0.0f32;
         for i in 0..BANDS {
             let level = self.spectrum.level[i];
+            if i < 8 {
+                bass_sum += level;
+            }
             let v = &mut self.viz[i];
             if level > *v {
-                *v += (level - *v) * (dt * 30.0).min(1.0);
+                *v += (level - *v) * (dt * 28.0).min(1.0);
             } else {
-                *v -= *v * (dt * 4.0).min(1.0);
+                *v -= *v * (dt * 4.5).min(1.0);
             }
-            let peak = &mut self.peaks[i];
-            *peak = (*peak - 0.2 * dt).max(*v).max(0.0);
+            if *v >= self.peaks[i] {
+                self.peaks[i] = *v;
+                self.peak_vel[i] = 0.0;
+            } else {
+                self.peak_vel[i] += dt * 0.85;
+                self.peaks[i] = (self.peaks[i] - self.peak_vel[i] * dt).max(0.0);
+            }
         }
+        let bass_target = if playing {
+            (bass_sum / 8.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.beat_pulse += (bass_target - self.beat_pulse) * (dt * 14.0).min(1.0);
+
+        // Advance celebratory pixel confetti particles.
+        for p in &mut self.particles {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vy += 0.65 * dt;
+            p.life -= dt;
+        }
+        self.particles.retain(|p| p.life > 0.0);
+
         if self
             .notice
             .as_ref()
@@ -2643,5 +2851,29 @@ mod tests {
         m.tick(now, 1.0 / 60.0);
         assert!(m.viz[0] > up * 0.9, "{} {}", m.viz[0], up);
         assert!(m.peaks[0] >= m.viz[0]);
+    }
+
+    #[test]
+    fn media_format_switches_cycles_and_animates() {
+        let now = Instant::now();
+        let mut m = Model::new(crate::palette::derive(&theme::fallback()), 0.0, now);
+        assert_eq!(m.media, MediaFormat::Vinyl);
+        assert_eq!(m.media_anim, 1.0);
+
+        m.press_screen(Hit::MediaCycle, now);
+        assert_eq!(m.media, MediaFormat::Cassette);
+        assert_eq!(m.media_anim, 0.0);
+
+        m.tick(now, 0.2);
+        assert!(m.media_anim >= 1.0);
+
+        m.press_screen(Hit::MediaFormat(MediaFormat::LaserDisc), now);
+        assert_eq!(m.media, MediaFormat::LaserDisc);
+        assert_eq!(m.media_anim, 0.0);
+
+        m.press_screen(Hit::MediaCycle, now);
+        assert_eq!(m.media, MediaFormat::Cd);
+        m.press_screen(Hit::MediaCycle, now);
+        assert_eq!(m.media, MediaFormat::Vinyl);
     }
 }
