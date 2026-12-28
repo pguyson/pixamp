@@ -60,6 +60,11 @@ use crate::spotify::service::{UiCommand, WorkerEvent};
 use crate::text::Text;
 use crate::{album, audio, clock, config, palette, status, theme};
 
+/// A visible window's frame callback arrives on its next compositor frame.
+/// If none arrives in this time, keep dirty drawing rather than stall behind
+/// `frame_pending`.
+const FRAME_CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Something for the compositor loop, from one of the other threads.
 #[allow(clippy::large_enum_variant)]
 pub enum AppEvent {
@@ -387,14 +392,25 @@ impl Ui {
     fn on_tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(1.0);
+        let state_before = self.app.model.state(self.last_tick);
         self.last_tick = now;
         self.app.model.spectrum = self.app.audio.spectrum();
-        if let Some(s) = self.app.status.get() {
+        if let Some(s) = self.app.status.get()
+            && self.app.model.status != Some(s)
+        {
             self.app.model.status = Some(s);
+            self.dirty = true;
         }
         self.load_art();
+        let notice_before = self.app.model.notice.is_some();
         self.app.model.tick(now, dt);
+        if notice_before && self.app.model.notice.is_none() {
+            self.dirty = true;
+        }
         self.update_clock();
+        if self.app.model.state(now) != state_before {
+            self.dirty = true;
+        }
         if now.duration_since(self.last_save) > Duration::from_secs(60) {
             self.last_save = now;
             if let Err(e) = config::save_listening(&self.app.state_path, &self.app.model.listening)
@@ -402,10 +418,21 @@ impl Ui {
                 tracing::warn!("saving listening time: {e}");
             }
         }
+        if self.frame_callback_stale(now) {
+            self.frame_pending = false;
+            self.frame_requested_at = None;
+        }
         if self.dirty && !self.frame_pending {
             self.present(now);
         }
         let _ = self.conn.flush();
+    }
+
+    fn frame_callback_stale(&self, now: Instant) -> bool {
+        self.frame_pending
+            && self
+                .frame_requested_at
+                .is_some_and(|at| now.duration_since(at) > FRAME_CALLBACK_TIMEOUT)
     }
 
     fn update_clock(&mut self) {
@@ -420,8 +447,11 @@ impl Ui {
                 format!("{city} {}", c.time)
             })
             .collect();
-        self.app.model.clock = clocks;
-        self.app.model.zones = extra;
+        if self.app.model.clock != clocks || self.app.model.zones != extra {
+            self.app.model.clock = clocks;
+            self.app.model.zones = extra;
+            self.dirty = true;
+        }
     }
 
     /// Start loading the cover when the track has a new `artUrl`.
@@ -661,21 +691,35 @@ impl Ui {
             &mut self.canvas,
             now,
         );
+        let animating = self.animating();
+        let request_callback = animating && !self.frame_pending;
+        let surface = self.surface.clone();
+        let qh = self.qh.clone();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        if let Err(e) = renderer.present(&self.canvas) {
-            tracing::error!("frame: {e:#}");
-            self.exit = true;
-            return;
-        }
-        self.dirty = false;
-        if self.animating()
-            && let Some(surface) = self.surface.clone()
-        {
-            let _ = surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-            self.frame_pending = true;
-            self.frame_requested_at = Some(now);
+        let mut requested = false;
+        match renderer.present(&self.canvas, || {
+            if request_callback && let Some(surface) = surface {
+                surface.frame(&qh, FrameCallbackData(surface.clone()));
+                requested = true;
+            }
+        }) {
+            Ok(true) => {
+                if request_callback {
+                    self.frame_pending = requested;
+                    self.frame_requested_at = requested.then_some(now);
+                }
+                self.dirty = request_callback && !requested;
+            }
+            Ok(false) => {
+                // The compositor did not hand out a frame; try again next tick.
+                self.dirty = true;
+            }
+            Err(e) => {
+                tracing::error!("frame: {e:#}");
+                self.exit = true;
+            }
         }
     }
 
@@ -777,7 +821,11 @@ impl CompositorHandler for Ui {
     }
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if !self.frame_pending {
+            return;
+        }
         self.frame_pending = false;
+        self.frame_requested_at = None;
         self.present(Instant::now());
         let _ = self.conn.flush();
     }

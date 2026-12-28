@@ -222,7 +222,15 @@ impl Renderer {
     }
 
     /// Show a Canvas. The texture is recreated only when the Canvas changes size.
-    pub fn present(&mut self, canvas: &crate::canvas::Canvas) -> anyhow::Result<()> {
+    ///
+    /// `before_commit` runs after a compositor frame is acquired and before the
+    /// buffer is committed, so a frame callback is requested for the commit.
+    /// Returns whether a frame was actually committed.
+    pub fn present(
+        &mut self,
+        canvas: &crate::canvas::Canvas,
+        before_commit: impl FnOnce(),
+    ) -> anyhow::Result<bool> {
         let (cw, ch) = (canvas.w.max(1) as u32, canvas.h.max(1) as u32);
         if self.canvas_size != (cw, ch) {
             self.texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -285,17 +293,18 @@ impl Renderer {
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    _ => return Ok(()),
+                    _ => return Ok(false),
                 }
             }
             // Nothing to show until the compositor wants a frame again.
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(anyhow::anyhow!("the surface rejected the frame"));
             }
         };
+        before_commit();
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -327,7 +336,7 @@ impl Renderer {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
-        Ok(())
+        Ok(true)
     }
 }
 

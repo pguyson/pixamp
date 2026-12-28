@@ -2433,6 +2433,27 @@ mod tests {
     }
 
     #[test]
+    fn pause_press_flips_a_playing_transport() {
+        let now = Instant::now();
+        let mut m = Model::new(crate::palette::derive(&theme::fallback()), 0.0, now);
+        m.apply_event(
+            &Event::Player(snapshot(Playback::Playing, Some(200_000_000), 0, now)),
+            now,
+        );
+        let caps = Caps {
+            can_pause: true,
+            ..Caps::default()
+        };
+        assert_eq!(
+            m.press(Hit::Play, None, caps, now),
+            Some(Command::PlayPause)
+        );
+        assert_eq!(m.pressed, Some(Hit::Play));
+        m.command_sent(&Command::PlayPause, now);
+        assert!(!m.is_playing());
+    }
+
+    #[test]
     fn a_new_track_drops_the_old_cover_and_wakes_the_canvas() {
         let now = Instant::now();
         let mut m = Model::new(crate::palette::derive(&theme::fallback()), 0.0, now);

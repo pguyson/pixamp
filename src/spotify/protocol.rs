@@ -242,11 +242,17 @@ pub struct AvailableActions {
 impl AvailableActions {
     pub fn parse(value: &Value) -> Self {
         let object = value.as_object();
+        // Soloist advertises available actions as objects: `{}` when the
+        // action needs no parameters, or an object carrying its parameters.
+        // Boolean values are tolerated for older payload shapes.
         let get = |name: &str| {
             object
                 .and_then(|o| o.get(name))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+                .is_some_and(|value| match value {
+                    Value::Object(_) => true,
+                    Value::Bool(enabled) => *enabled,
+                    _ => false,
+                })
         };
         Self {
             pause: get("pause"),
@@ -756,7 +762,7 @@ mod tests {
                 "entity_type": "track",
                 "decorations": {"identity": {"name": "Old Song"}}
             },
-            "available_actions": {"pause": true, "play": true, "seek": false}
+            "available_actions": {"pause": {}, "play": {}, "seek": false}
         });
         let state = PlaybackState::parse(&value).unwrap();
         let snapshot = state.snapshot(Instant::now());
@@ -778,7 +784,7 @@ mod tests {
               "position":{"position_ms":30000,"timestamp_ms":1000,"speed":1.0},
               "volume":80,"is_active":false,
               "options":{"shuffle":true,"repeat":"context","playback_speed":1.0,"modes":{"context_enhancement":"NONE"}},
-              "available_actions":{"pause":true,"play":false,"seek":true,"skip_next":true,"skip_prev":false,"add_to_queue":true,"shuffle":true,"set_repeat":true}
+              "available_actions":{"pause":{},"seek":{},"seek_backward":{"step_ms":15000},"seek_forward":{"step_ms":15000},"skip_next":{},"add_to_queue":{},"shuffle":{},"set_repeat":{}}
             }"#,
         )
         .unwrap();
@@ -786,6 +792,12 @@ mod tests {
         assert_eq!(state.status(), Status::Playing);
         assert_eq!(state.audio_quality, "high");
         assert!(!state.available_actions.caps().can_play);
+        assert!(state.available_actions.caps().can_pause);
+        assert!(state.available_actions.caps().can_seek);
+        assert!(state.available_actions.caps().can_go_next);
+        assert!(!state.available_actions.caps().can_previous);
+        assert!(state.available_actions.caps().can_add_to_queue);
+        assert!(state.available_actions.caps().can_shuffle);
         assert!(state.available_actions.caps().can_repeat);
         let snapshot = state.snapshot(Instant::now());
         assert_eq!(snapshot.identity, "Pixamp");
