@@ -71,8 +71,6 @@ pub enum AppEvent {
     Worker(WorkerEvent),
     /// The cover for an `mpris:artUrl`, when it could be loaded.
     Art(String, Option<Art>),
-    /// The cover for a Browse item page, when it could be loaded.
-    BrowseArt(String, Option<Art>),
 }
 
 /// Everything the loop needs that is not Wayland.
@@ -485,50 +483,6 @@ impl Ui {
                 })
                 .ok();
         }
-        let cover = self.browse_cover_url();
-        match cover {
-            Some(url) => {
-                if self.app.model.browse_art_for.as_deref() != Some(url.as_str()) {
-                    self.app.model.browse_art_for = Some(url.clone());
-                    self.app.model.browse_art = None;
-                    let events = self.app.event_tx.clone();
-                    let Ok(mut wake) = self.app.wake_tx.try_clone() else {
-                        return;
-                    };
-                    std::thread::Builder::new()
-                        .name("pixamp-browse-art".into())
-                        .spawn(move || {
-                            let art = album::load(&url, album::ART_SIZE)
-                                .map_err(|e| tracing::debug!("cover {url}: {e:#}"))
-                                .ok();
-                            let _ = events.send(AppEvent::BrowseArt(url, art));
-                            let _ = wake.write(&[1]);
-                        })
-                        .ok();
-                }
-            }
-            None => {
-                self.app.model.browse_art = None;
-                self.app.model.browse_art_for = None;
-            }
-        }
-    }
-
-    fn browse_cover_url(&self) -> Option<String> {
-        use crate::model::{BrowseView, Screen};
-        match &self.app.model.screen {
-            Screen::Browse(BrowseView::Album {
-                album: Some(item), ..
-            }) => item.cover_url.clone(),
-            Screen::Browse(BrowseView::Artist {
-                artist: Some(item), ..
-            }) => item.cover_url.clone(),
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                detail.playlist.cover_url.clone()
-            }
-            Screen::Browse(BrowseView::TrackDetail { track }) => track.cover_url.clone(),
-            _ => None,
-        }
     }
 
     fn on_app_events(&mut self) {
@@ -539,11 +493,6 @@ impl Ui {
                 AppEvent::Art(url, art) => {
                     if self.app.model.art_for.as_deref() == Some(url.as_str()) {
                         self.app.model.art = art;
-                    }
-                }
-                AppEvent::BrowseArt(url, art) => {
-                    if self.app.model.browse_art_for.as_deref() == Some(url.as_str()) {
-                        self.app.model.browse_art = art;
                     }
                 }
             }
@@ -591,11 +540,11 @@ impl Ui {
     fn screen_hit(&self, l: &Layout, gx: i32, gy: i32) -> Option<layout::Hit> {
         use crate::model::Screen;
         let screen = &self.app.model.screen;
-        let screen_layout = l.screen_layout(screen, self.app.model.confirmation.is_some());
+        let screen_layout = l.screen_layout(screen);
         let hit = screen_layout.hit(gx, gy);
         match screen {
             Screen::Playback | Screen::Idle => hit.or_else(|| l.hit(gx, gy)),
-            Screen::Browse(_) | Screen::SignIn | Screen::Pairing | Screen::Setup(_) => hit,
+            Screen::Pairing | Screen::Setup => hit,
         }
     }
 
@@ -740,10 +689,7 @@ impl Ui {
 
     fn needs_marquee(&mut self, l: &Layout) -> bool {
         if !matches!(self.app.model.screen, crate::model::Screen::Playback) {
-            let sl = l.screen_layout(
-                &self.app.model.screen,
-                self.app.model.confirmation.is_some(),
-            );
+            let sl = l.screen_layout(&self.app.model.screen);
             let header = draw::screen_header_text(&self.app.model);
             if self
                 .app
@@ -756,24 +702,6 @@ impl Ui {
                 .width
                 > sl.metadata.w
             {
-                return true;
-            }
-            if !matches!(
-                self.app.model.screen,
-                crate::model::Screen::SignIn
-                    | crate::model::Screen::Pairing
-                    | crate::model::Screen::Setup(_)
-            ) && sl.items.iter().any(|rect| {
-                draw::screen_item_texts(&self.app.model)
-                    .into_iter()
-                    .any(|text| {
-                        self.app
-                            .text
-                            .line(&text, draw::screen_text_px(l), crate::text::Weight::Regular)
-                            .width
-                            > rect.w
-                    })
-            }) {
                 return true;
             }
         }

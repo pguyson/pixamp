@@ -17,7 +17,6 @@ use tungstenite::client::{IntoClientRequest, client_with_config};
 use tungstenite::protocol::WebSocketConfig;
 
 use super::protocol::{WsCommand, WsEvent, parse_ws_event};
-use super::web::ApiError;
 
 pub const DEVICE_NAME: &str = "Pixamp";
 pub const DOWNLOADS_URL: &str =
@@ -789,7 +788,7 @@ pub fn stop_recorded_soloist(paths: &SoloistPaths) {
 }
 
 /// Remember that the Soloist API Key step saved a key, so Setup skips that
-/// step until logout clears Soloist's data with it.
+/// step until reset clears Soloist's data with it.
 pub fn mark_soloist_key_set(config: &crate::config::Config) -> Result<(), String> {
     let path = config.soloist_key_path();
     if let Some(dir) = path.parent() {
@@ -799,7 +798,7 @@ pub fn mark_soloist_key_set(config: &crate::config::Config) -> Result<(), String
 }
 
 /// Remove Pixamp-owned Soloist state/cache, the saved-key marker and the
-/// Album Art cache after logout.
+/// Album Art cache after reset.
 pub fn clear_soloist_and_art_cache(config: &crate::config::Config) -> Result<(), String> {
     let _ = fs::remove_file(config.soloist_key_path());
     for dir in [config.soloist_data_dir(), config.soloist_cache_dir()] {
@@ -813,12 +812,21 @@ pub fn clear_soloist_and_art_cache(config: &crate::config::Config) -> Result<(),
     Ok(())
 }
 
-/// Shared logout filesystem cleanup: stop a recorded Soloist child, clear Soloist
-/// dirs/cache and Album Art cache, and clear the Web API account token.
-pub fn logout_storage(config: &crate::config::Config) -> Result<(), String> {
+/// Read `len` random bytes from `/dev/urandom` for the device identity.
+pub fn random_bytes(len: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0; len];
+    File::open("/dev/urandom")
+        .map_err(|e| format!("cannot open /dev/urandom: {e}"))?
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("cannot read random bytes: {e}"))?;
+    Ok(bytes)
+}
+
+/// Shared reset filesystem cleanup: stop a recorded Soloist child and clear
+/// Soloist dirs/cache, the saved-key marker, and the Album Art cache.
+pub fn reset_storage(config: &crate::config::Config) -> Result<(), String> {
     let paths = SoloistPaths::from_config(config);
     stop_recorded_soloist(&paths);
-    super::auth::logout(&config.account_path())?;
     clear_soloist_and_art_cache(config)
 }
 
@@ -1077,11 +1085,6 @@ pub fn spawn_ws(
         stop_tx,
         join: Some(join),
     }
-}
-
-/// Convert a Web API error into the persistent Canvas notice text.
-pub fn api_notice(error: &ApiError) -> String {
-    error.notice_text().to_owned()
 }
 
 #[cfg(test)]
@@ -1461,11 +1464,6 @@ mod tests {
         assert_eq!(parsed, WsEvent::Unknown("command".to_owned()));
         assert!(received.contains(r#""command":"pause""#));
         handle.stop();
-    }
-
-    #[test]
-    fn api_notice_is_nonempty() {
-        assert!(!api_notice(&ApiError::Notice("problem".to_owned())).is_empty());
     }
 
     fn tempdir(label: &str) -> PathBuf {

@@ -1,5 +1,5 @@
-//! Golden images: the Canvas for both layouts, the fixture Player states, and
-//! the Sign In and Setup Screens.
+//! Golden images: the Canvas for all layouts, the fixture Player states, and
+//! the Soloist API Key Setup Screen.
 //!
 //! Regenerate with `PIXAMP_UPDATE_GOLDEN=1 cargo test --test golden` after an
 //! intentional visual change; the comparison allows half a percent of pixels
@@ -15,19 +15,15 @@ const CASES: &[(&str, (u32, u32), Fixture)] = &[
     ("wide-cd", (2560, 720), Fixture::Cd),
     ("wide-idle", (2560, 720), Fixture::Idle),
     ("wide-light", (2560, 720), Fixture::Light),
-    ("wide-sign-in", (2560, 720), Fixture::SignIn),
-    ("wide-setup-app", (2560, 720), Fixture::SetupApp),
-    ("wide-setup-client-id", (2560, 720), Fixture::SetupClientId),
     (
         "wide-setup-soloist-key",
         (2560, 720),
         Fixture::SetupSoloistKey,
     ),
-    ("narrow-setup-app", (1402, 1708), Fixture::SetupApp),
     (
-        "narrow-setup-client-id",
+        "narrow-setup-soloist-key",
         (1402, 1708),
-        Fixture::SetupClientId,
+        Fixture::SetupSoloistKey,
     ),
     ("standard-playing", (3840, 2160), Fixture::Playing),
     ("narrow-playing", (1402, 1708), Fixture::Playing),

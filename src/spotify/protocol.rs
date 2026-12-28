@@ -234,7 +234,6 @@ pub struct AvailableActions {
     pub seek: bool,
     pub skip_next: bool,
     pub skip_prev: bool,
-    pub add_to_queue: bool,
     pub shuffle: bool,
     pub set_repeat: bool,
 }
@@ -260,7 +259,6 @@ impl AvailableActions {
             seek: get("seek"),
             skip_next: get("skip_next"),
             skip_prev: get("skip_prev"),
-            add_to_queue: get("add_to_queue"),
             shuffle: get("shuffle"),
             set_repeat: get("set_repeat"),
         }
@@ -273,7 +271,6 @@ impl AvailableActions {
             can_play: self.play,
             can_pause: self.pause,
             can_seek: self.seek,
-            can_add_to_queue: self.add_to_queue,
             can_shuffle: self.shuffle,
             can_repeat: self.set_repeat,
         }
@@ -400,57 +397,6 @@ impl AuthState {
     }
 }
 
-/// One Spotify Connect queue entry.
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueueEntry {
-    pub uid: String,
-    pub source: String,
-    pub item: Entity,
-}
-
-impl QueueEntry {
-    pub fn parse(value: &Value) -> Option<Self> {
-        Some(Self {
-            uid: value
-                .get("uid")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            source: value
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("queue")
-                .to_owned(),
-            item: parse_entity(value.get("item").unwrap_or(&Value::Null)),
-        })
-    }
-}
-
-/// A queue_changed payload's previous and upcoming entries.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct QueueChanged {
-    pub previous: Vec<QueueEntry>,
-    pub upcoming: Vec<QueueEntry>,
-}
-
-impl QueueChanged {
-    pub fn parse(value: &Value) -> Option<Self> {
-        let parse_list = |name: &str| {
-            value
-                .get(name)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(QueueEntry::parse)
-                .collect()
-        };
-        Some(Self {
-            previous: parse_list("previous"),
-            upcoming: parse_list("upcoming"),
-        })
-    }
-}
-
 /// A parsed inbound WebSocket payload.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
@@ -461,10 +407,6 @@ pub enum WsEvent {
         query: bool,
     },
     PositionSync(PositionAnchor),
-    Queue {
-        queue: QueueChanged,
-        query: bool,
-    },
     Options(PlaybackOptions),
     Context(Entity),
     Device {
@@ -503,13 +445,6 @@ pub fn parse_ws_value(value: &Value) -> WsEvent {
             .get("position")
             .and_then(PositionAnchor::parse)
             .map_or_else(|| WsEvent::Unknown(kind.to_owned()), WsEvent::PositionSync),
-        "queue_changed" => QueueChanged::parse(value).map_or_else(
-            || WsEvent::Unknown(kind.to_owned()),
-            |queue| WsEvent::Queue {
-                queue,
-                query: false,
-            },
-        ),
         "options_changed" => value
             .get("options")
             .and_then(PlaybackOptions::parse)
@@ -563,13 +498,11 @@ pub fn parse_ws_value(value: &Value) -> WsEvent {
 pub enum WsCommand {
     GetAuthState,
     GetState,
-    GetQueue(Option<u32>),
     Play(Option<String>),
     Pause,
     SkipNext,
     SkipPrev,
     Seek { position_ms: i64 },
-    AddToQueue { uri: String },
     SetShuffle { enabled: bool },
     SetRepeatContext { enabled: bool },
     SetRepeatTrack { enabled: bool },
@@ -582,13 +515,11 @@ impl WsCommand {
         match self {
             Self::GetAuthState => "get_auth_state",
             Self::GetState => "get_state",
-            Self::GetQueue(_) => "get_queue",
             Self::Play(_) => "play",
             Self::Pause => "pause",
             Self::SkipNext => "skip_next",
             Self::SkipPrev => "skip_prev",
             Self::Seek { .. } => "seek",
-            Self::AddToQueue { .. } => "add_to_queue",
             Self::SetShuffle { .. } => "set_shuffle",
             Self::SetRepeatContext { .. } => "set_repeat_context",
             Self::SetRepeatTrack { .. } => "set_repeat_track",
@@ -609,11 +540,6 @@ impl WsCommand {
             | Self::SkipPrev
             | Self::Activate
             | Self::Deactivate => {}
-            Self::GetQueue(limit) => {
-                if let Some(limit) = limit {
-                    object.insert("limit".into(), json!(limit));
-                }
-            }
             Self::Play(uri) => {
                 if let Some(uri) = uri {
                     object.insert("uri".into(), json!(uri));
@@ -621,9 +547,6 @@ impl WsCommand {
             }
             Self::Seek { position_ms } => {
                 object.insert("position_ms".into(), json!(position_ms));
-            }
-            Self::AddToQueue { uri } => {
-                object.insert("uri".into(), json!(uri));
             }
             Self::SetShuffle { enabled }
             | Self::SetRepeatContext { enabled }
@@ -672,21 +595,6 @@ mod tests {
         assert_eq!(
             WsCommand::Seek { position_ms: 4200 }.json(),
             r#"{"command":"seek","position_ms":4200,"type":"command"}"#
-        );
-        assert_eq!(
-            WsCommand::GetQueue(Some(0)).json(),
-            r#"{"command":"get_queue","limit":0,"type":"command"}"#
-        );
-        assert_eq!(
-            WsCommand::GetQueue(None).json(),
-            r#"{"command":"get_queue","type":"command"}"#
-        );
-        assert_eq!(
-            WsCommand::AddToQueue {
-                uri: "spotify:track:t".into()
-            }
-            .json(),
-            r#"{"command":"add_to_queue","type":"command","uri":"spotify:track:t"}"#
         );
         assert_eq!(
             WsCommand::SetShuffle { enabled: true }.json(),
@@ -784,7 +692,7 @@ mod tests {
               "position":{"position_ms":30000,"timestamp_ms":1000,"speed":1.0},
               "volume":80,"is_active":false,
               "options":{"shuffle":true,"repeat":"context","playback_speed":1.0,"modes":{"context_enhancement":"NONE"}},
-              "available_actions":{"pause":{},"seek":{},"seek_backward":{"step_ms":15000},"seek_forward":{"step_ms":15000},"skip_next":{},"add_to_queue":{},"shuffle":{},"set_repeat":{}}
+              "available_actions":{"pause":{},"seek":{},"seek_backward":{"step_ms":15000},"seek_forward":{"step_ms":15000},"skip_next":{},"shuffle":{},"set_repeat":{}}
             }"#,
         )
         .unwrap();
@@ -796,7 +704,6 @@ mod tests {
         assert!(state.available_actions.caps().can_seek);
         assert!(state.available_actions.caps().can_go_next);
         assert!(!state.available_actions.caps().can_previous);
-        assert!(state.available_actions.caps().can_add_to_queue);
         assert!(state.available_actions.caps().can_shuffle);
         assert!(state.available_actions.caps().can_repeat);
         let snapshot = state.snapshot(Instant::now());

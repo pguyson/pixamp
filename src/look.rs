@@ -15,7 +15,7 @@ use crate::canvas::Canvas;
 use crate::clock;
 use crate::draw;
 use crate::layout::Layout;
-use crate::model::{MediaFormat, Model, Screen, SetupStep};
+use crate::model::{MediaFormat, Model, Screen};
 use crate::mpris::{Caps, Snapshot, Status as Playback, Track};
 use crate::palette;
 use crate::status::Status;
@@ -33,11 +33,7 @@ pub enum Fixture {
     Idle,
     Notice,
     Light,
-    /// The Sign In Screen with nothing awaited yet.
-    SignIn,
-    /// The three Setup Screens with their fields filled.
-    SetupApp,
-    SetupClientId,
+    /// The Soloist API Key Setup Screen with its field filled.
     SetupSoloistKey,
 }
 
@@ -121,14 +117,8 @@ pub fn fixture_model(
 ) -> Model {
     let mut m = Model::new(palette, 3.0 * crate::model::LEVEL_SECONDS + 400.0, now);
     m.dim_after = Duration::from_secs(5 * 60);
-    m.account_signed_in = true;
     m.playback_enabled = true;
-    // The Spotify App and Client ID steps and the Sign In Screen are drawn
-    // while signed out; the Soloist API Key step follows a sign-in.
-    let setup = matches!(
-        fixture,
-        Fixture::SetupApp | Fixture::SetupClientId | Fixture::SetupSoloistKey | Fixture::SignIn
-    );
+    let setup = fixture == Fixture::SetupSoloistKey;
     m.media = match fixture {
         Fixture::Cassette => MediaFormat::Cassette,
         Fixture::LaserDisc => MediaFormat::LaserDisc,
@@ -137,23 +127,11 @@ pub fn fixture_model(
     };
     m.screen = match fixture {
         Fixture::Idle => Screen::Idle,
-        Fixture::SetupApp => Screen::Setup(SetupStep::SpotifyApp),
-        Fixture::SetupClientId => Screen::Setup(SetupStep::ClientId),
-        Fixture::SetupSoloistKey => Screen::Setup(SetupStep::SoloistKey),
-        Fixture::SignIn => Screen::SignIn,
+        Fixture::SetupSoloistKey => Screen::Setup,
         _ => Screen::Playback,
     };
-    if matches!(
-        fixture,
-        Fixture::SetupApp | Fixture::SetupClientId | Fixture::SignIn
-    ) {
-        m.account_signed_in = false;
-        m.playback_enabled = false;
-    }
-    match fixture {
-        Fixture::SetupClientId => m.setup_client_id = "0f1e2d3c4b5a69788796a5b4c3d2e1f0".into(),
-        Fixture::SetupSoloistKey => m.setup_soloist_key = "soloist-api-key-0123456789abcdef".into(),
-        _ => {}
+    if fixture == Fixture::SetupSoloistKey {
+        m.setup_soloist_key = "soloist-api-key-0123456789abcdef".into();
     }
     let evening = chrono::DateTime::parse_from_rfc3339("2026-12-24T14:05:00+07:00").unwrap();
     m.clock = vec![clock::format(evening, lang)];
@@ -190,7 +168,6 @@ pub fn fixture_model(
                     can_play: true,
                     can_pause: true,
                     can_seek: true,
-                    can_add_to_queue: true,
                     can_shuffle: true,
                     can_repeat: true,
                 },

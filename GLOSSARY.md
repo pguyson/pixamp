@@ -1,6 +1,6 @@
 # Pixamp
 
-Pixamp is a retro pixel-style controller and visualizer for the music playing on the desktop, shown as an ordinary window on an Omarchy (Arch + Hyprland) desktop. This glossary fixes the words used in its design and code.
+Pixamp is a retro pixel-style controller and visualizer for Spotify Connect playback, shown as an ordinary window on an Omarchy (Arch + Hyprland) desktop. This glossary fixes the words used in its design and code.
 
 ## Language
 
@@ -21,67 +21,47 @@ The smallest square of the retro grid the **Canvas** is drawn on. It is about 0.
 _Avoid_: virtual pixel, logical pixel, grid unit
 
 **Wide Layout**:
-The **Canvas** arrangement for a window at least 2.4:1: three zones side by side.
+The **Canvas** arrangement for a window at least 2.4:1: clean top HUD, media deck and transport left, **Visualizer** and attribution tray right.
 
 **Standard Layout**:
-The **Canvas** arrangement for a window between about 1.1:1 and 2.4:1: album and track info on the left, **Visualizer** on the right, **Transport** along the bottom.
+The **Canvas** arrangement for a window between about 1.1:1 and 2.4:1: clean top HUD, media deck and transport left, **Visualizer** right, attribution tray along the bottom.
 
 **Narrow Layout**:
 The **Canvas** arrangement for a window taller than about 1.1:1: one column, top to bottom.
 
-**Account**:
-The Spotify subscription identity Pixamp is signed into.
-_Avoid_: user, profile, login
-
 **Spotify Device**:
-The Spotify Connect device Pixamp registers for its **Account**, named Pixamp, so Spotify apps can target Pixamp for playback.
+The Spotify Connect device Pixamp registers via Spotify Soloist, named Pixamp, so Spotify apps and the Spotify Web Player can target Pixamp for playback.
 _Avoid_: speaker, endpoint, Connect speaker
 
 **Pairing**:
-Approving Pixamp's **Spotify Device** in a Spotify app so it can play for the **Account**.
+Approving Pixamp's **Spotify Device** in a Spotify app or web player so it can play audio through Soloist.
 
 **Playback Owner**:
 The one Pixamp instance on a host that drives the **Spotify Device** and **Player**; other Pixamp instances stay idle.
 _Avoid_: leader, primary, master
 
 **Player**:
-The Spotify playback Pixamp is showing and controlling for its **Account**.
+The Spotify Connect playback Pixamp is showing and controlling through Soloist.
 _Avoid_: Spotify (when meaning the Player), source, client, MPRIS player
 
-**Library**:
-The **Account**'s Spotify playlists, albums, artists and tracks, which Pixamp browses and can modify.
-_Avoid_: catalog, collection
-
-**Queue**:
-The Spotify Connect queue of tracks lined up to play on the **Player**.
-_Avoid_: playlist (when meaning the queue), local queue
-
-**Search**:
-A Spotify query and its results, used to choose music for the **Queue** or save to the **Library**.
-_Avoid_: query, lookup
-
 **Setup**:
-The five steps a person completes so Pixamp can play for an **Account**: Spotify App, Client ID, Sign In, Soloist API Key and **Pairing**.
+The two steps a person completes so Pixamp can play: Soloist API Key and **Pairing**.
 _Avoid_: wizard, onboarding, first-run setup, login
 
 **Setup Step**:
-One of the five parts of **Setup**, each shown on its own screen.
+One of the two parts of **Setup**, each shown on its own screen.
 
 **Setup Screen**:
-The **Canvas** screen for one **Setup Step**. It shows no **Transport**.
+The **Canvas** screen for the Soloist API Key **Setup Step**. It shows no **Transport**.
 _Avoid_: wizard page
 
-**Sign In Screen**:
-The **Setup Screen** for the Sign In step, which signs Pixamp into an **Account** through the browser.
-_Avoid_: login screen, auth screen
-
-**Browse Screen**:
-The **Canvas** screen that replaces playback with browsable lists for **Search**, **Library** and **Queue**.
-_Avoid_: overlay, panel
-
 **Idle Screen**:
-What the **Canvas** shows while the **Player** is not playing: signed-in idle, stopped, or playback unavailable.
+What the **Canvas** shows while the **Player** is not playing: stopped, unpaired, or playback unavailable.
 _Avoid_: home screen
+
+**Reset**:
+The touch action in the attribution tray that stops Soloist, clears Soloist data and cache (including the saved API key marker) and the **Album Art** cache, and returns to **Setup**.
+_Avoid_: logout
 
 **Dimmed**:
 The **Canvas** state after five minutes paused without a touch: faded to 20% brightness until a touch, command or track change.

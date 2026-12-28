@@ -1,6 +1,6 @@
 //! What Pixamp knows, and the rules that turn it into what the Canvas shows:
 //! the Player and its position, Listening Time and Levels, the Spectrum, the
-//! Status, and whether the Canvas is Live, Idle, Dimmed or Locked.
+//! Status, Setup state, and whether the Canvas is Live, Idle or Dimmed.
 
 use std::time::{Duration, Instant};
 
@@ -11,10 +11,7 @@ use crate::audio::{BANDS, Spectrum};
 use crate::layout::Hit;
 use crate::mpris::{Command, Event, Snapshot, Status as Playback};
 use crate::palette::Palette;
-use crate::spotify::service::{AccountUi, BrowsePayload, UiCommand, WorkerEvent};
-use crate::spotify::web::{
-    MusicKind, PlaylistDetail, SEARCH_QUERY_MAX, SearchTags, WebItem, WebPage,
-};
+use crate::spotify::service::{UiCommand, WorkerEvent};
 use crate::status::Status;
 
 /// Seconds of Listening Time in one Level.
@@ -26,7 +23,7 @@ pub const DIM_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A notice stays on the Canvas this long.
 pub const NOTICE_FOR: Duration = Duration::from_secs(4);
 
-/// Most characters a Setup Step's field holds.
+/// Most characters the Soloist API Key field holds.
 const SETUP_TEXT_MAX: usize = 128;
 
 /// The Record turns at 33 1/3 rpm while the Player plays.
@@ -111,7 +108,7 @@ pub struct Particle {
     pub life: f32,
 }
 
-/// Which Canvas the user is looking at.
+/// Which Canvas brightness/track state the user is looking at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Paused and untouched for five minutes: everything at 20% brightness.
@@ -148,166 +145,17 @@ impl Listening {
 }
 
 /// The active Canvas screen.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    /// A Setup Step with its own Setup Screen: Spotify App, Client ID or
-    /// Soloist API Key.
-    Setup(SetupStep),
-    /// The Sign In step: no Account is signed in and a Client ID is known.
-    SignIn,
-    /// Spotify playback unavailable (unpaired, expired build, owner conflict,
-    /// non-owner playback disabled, paused/idle Stopped session).
+    /// The Soloist API Key Setup Screen.
+    Setup,
+    /// Playback unavailable (unpaired, expired build, owner conflict,
+    /// non-owner playback disabled, or paused/idle Stopped session).
     Idle,
     /// Paired Spotify playback Canvas.
     Playback,
     /// Soloist LAN pairing instruction screen.
     Pairing,
-    /// Web API Browse/Library/Queue/detail canvas.
-    Browse(BrowseView),
-}
-
-impl Screen {
-    pub fn is_browse(&self) -> bool {
-        matches!(self, Screen::Browse(_))
-    }
-}
-
-/// The Setup Steps shown on their own Setup Screen, besides Sign In and
-/// Pairing, which have theirs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetupStep {
-    SpotifyApp,
-    ClientId,
-    SoloistKey,
-}
-
-/// Root Browse tabs: Search, Library, Queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrowseTab {
-    Search,
-    Library,
-    Queue,
-}
-
-/// A Browse tab page or item detail screen from Web API reads.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BrowseView {
-    Search {
-        kind: MusicKind,
-        query: String,
-        tags: SearchTags,
-        limit: u32,
-        offset: u32,
-        page: WebPage,
-    },
-    Library {
-        kind: MusicKind,
-        page: usize,
-        limit: u32,
-        data: WebPage,
-    },
-    Queue {
-        page: usize,
-        limit: u32,
-        items: Vec<WebItem>,
-        has_next: bool,
-    },
-    Album {
-        album_id: String,
-        page: usize,
-        limit: u32,
-        tracks: WebPage,
-        album: Option<WebItem>,
-    },
-    Artist {
-        artist_id: String,
-        page: usize,
-        limit: u32,
-        albums: WebPage,
-        artist: Option<WebItem>,
-    },
-    Playlist {
-        playlist_id: String,
-        page: usize,
-        limit: u32,
-        detail: PlaylistDetail,
-    },
-    /// A track item page: Play, Add to queue, Save/Remove Library, Add to playlist.
-    TrackDetail { track: WebItem },
-    /// Owned/followed playlist picker for appending a track at the end.
-    OwnPlaylistsPicker {
-        page: usize,
-        limit: u32,
-        data: WebPage,
-    },
-    /// Playlist create/edit keyboard screen.
-    PlaylistEditor(PlaylistEditor),
-}
-
-/// Which playlist editor field the ASCII keyboard edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorField {
-    Name,
-    Description,
-}
-
-/// Playlist create/edit screen state. Name is required; blank description is
-/// omitted. Collaborative is only valid for private playlists.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlaylistEditor {
-    /// `None` creates a playlist; `Some(id)` edits an owned playlist.
-    pub playlist_id: Option<String>,
-    pub name: String,
-    pub description: String,
-    pub public: bool,
-    pub collaborative: bool,
-    pub active_field: EditorField,
-}
-
-impl PlaylistEditor {
-    pub fn create() -> Self {
-        Self {
-            playlist_id: None,
-            name: String::new(),
-            description: String::new(),
-            public: false,
-            collaborative: false,
-            active_field: EditorField::Name,
-        }
-    }
-
-    pub fn edit(item: &WebItem) -> Self {
-        Self {
-            playlist_id: Some(item.id.clone()),
-            name: item.name.clone(),
-            description: item.description.clone().unwrap_or_default(),
-            public: item.public.unwrap_or(false),
-            collaborative: item.collaborative && item.public != Some(true),
-            active_field: EditorField::Name,
-        }
-    }
-
-    pub fn active_text(&self) -> &str {
-        match self.active_field {
-            EditorField::Name => &self.name,
-            EditorField::Description => &self.description,
-        }
-    }
-
-    fn active_text_mut(&mut self) -> &mut String {
-        match self.active_field {
-            EditorField::Name => &mut self.name,
-            EditorField::Description => &mut self.description,
-        }
-    }
-}
-
-/// A pending destructive operation awaiting touch confirmation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Confirmation {
-    pub prompt: String,
-    pub action: UiCommand,
 }
 
 /// Everything the Canvas is drawn from.
@@ -320,9 +168,6 @@ pub struct Model {
     /// The cover for `art_for` (its `mpris:artUrl`), once loaded.
     pub art: Option<Art>,
     pub art_for: Option<String>,
-    /// The cover for a Browse item page and its cover URL, once loaded.
-    pub browse_art: Option<Art>,
-    pub browse_art_for: Option<String>,
     pub spectrum: Spectrum,
     pub status: Option<Status>,
     pub listening: Listening,
@@ -358,44 +203,22 @@ pub struct Model {
     pub dim_after: Duration,
     /// Active Canvas screen.
     pub screen: Screen,
-    /// Whether Spotify Account credentials are signed in.
-    pub account_signed_in: bool,
     /// Whether `[spotify] playback` is enabled (owner playback supervisor).
     pub playback_enabled: bool,
     /// Persistent playback-unavailable Canvas Notice.
     pub unavailable_notice: Option<String>,
     /// Expired Soloist build Notice downloads link state.
     pub expired_build: bool,
-    /// Whether touch pairing is offered on this signed-in unavailable screen.
+    /// Whether touch pairing is offered on the Idle Screen.
     pub pair_allowed: bool,
-    /// Persistent Setup Step or Sign In notice in the screen header.
-    pub sign_in_notice: Option<String>,
-    /// Text in the Client ID step's field: the current Client ID when the
-    /// person came back from the Sign In Screen.
-    pub setup_client_id: String,
-    /// Whether the Canvas may change the Client ID; false when `[spotify]
-    /// client_id` pins it.
-    pub client_id_editable: bool,
+    /// Persistent Setup Screen notice in the header.
+    pub setup_notice: Option<String>,
     /// Text in the Soloist API Key step's field. Never drawn unmasked.
     pub setup_soloist_key: String,
-    /// Whether a sign-in attempt is awaited from the browser.
-    pub sign_in_pending: bool,
     /// Soloist LAN pairing instruction active screen flag.
     pub pairing_active: bool,
-    /// Destructive mutation awaiting confirmation.
-    pub confirmation: Option<Confirmation>,
-    /// Previous screen for Back navigation from a detail/picker/editor.
-    pub back_stack: Vec<Screen>,
-    /// Album/artist detail metadata retained across paged catalog reads.
-    pub detail_item: Option<WebItem>,
-    /// Track URI pending append from the Add-to-playlist picker.
-    pub pending_add_track_uri: Option<String>,
     /// Whether the Spotify desktop application is installed for OPEN SPOTIFY.
     pub spotify_installed: bool,
-    /// Latest Soloist queue_changed broadcast upcoming entries (capped by Soloist).
-    pub queue_upcoming: Vec<WebItem>,
-    /// Latest Soloist queue_changed broadcast previous entries (capped by Soloist).
-    pub queue_previous: Vec<WebItem>,
 }
 
 impl Model {
@@ -407,8 +230,6 @@ impl Model {
             position_at: now,
             art: None,
             art_for: None,
-            browse_art: None,
-            browse_art_for: None,
             spectrum: Spectrum {
                 level: [0.0; BANDS],
                 silent: true,
@@ -435,25 +256,15 @@ impl Model {
             clock: Vec::new(),
             zones: Vec::new(),
             dim_after: DIM_AFTER,
-            screen: Screen::SignIn,
-            account_signed_in: false,
+            screen: Screen::Idle,
             playback_enabled: false,
             unavailable_notice: None,
             expired_build: false,
             pair_allowed: false,
-            sign_in_notice: None,
-            setup_client_id: String::new(),
-            client_id_editable: true,
+            setup_notice: None,
             setup_soloist_key: String::new(),
-            sign_in_pending: false,
             pairing_active: false,
-            confirmation: None,
-            back_stack: Vec::new(),
-            detail_item: None,
-            pending_add_track_uri: None,
             spotify_installed: crate::spotify::service::spotify_installed(),
-            queue_upcoming: Vec::new(),
-            queue_previous: Vec::new(),
         }
     }
 
@@ -561,95 +372,75 @@ impl Model {
         self.last_activity = now;
     }
 
-    /// Take one event from the pixamp-spotify worker and update the Canvas
-    /// screen, browse pages, playback snapshot, or persistent notice.
+    fn clear_playback_state(&mut self) {
+        self.player = None;
+        self.art = None;
+        self.art_for = None;
+        self.seek_drag = None;
+        self.pressed = None;
+    }
+
+    /// Take one event from the `pixamp-spotify` worker and update the Canvas
+    /// screen, playback snapshot, or persistent notice.
     pub fn apply_worker_event(&mut self, event: &WorkerEvent, now: Instant) {
         match event.clone() {
-            WorkerEvent::Account(AccountUi::SignedIn { playback_enabled }) => {
-                self.account_signed_in = true;
+            WorkerEvent::Ready { playback_enabled } => {
                 self.playback_enabled = playback_enabled;
-                self.sign_in_pending = false;
                 self.setup_soloist_key.clear();
-                self.sign_in_notice = None;
+                self.setup_notice = None;
                 self.unavailable_notice = None;
                 self.expired_build = false;
                 self.pair_allowed = false;
                 self.pairing_active = false;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
                 self.screen = Screen::Idle;
                 if !playback_enabled {
-                    self.player = None;
-                    self.art = None;
-                    self.art_for = None;
-                    self.seek_drag = None;
-                    self.pressed = None;
+                    self.clear_playback_state();
                 }
                 self.wake(now);
             }
-            WorkerEvent::Account(AccountUi::SignIn {
+            WorkerEvent::Setup {
                 notice,
-                client_id,
-                client_id_editable,
-            }) => {
-                self.setup_client_id = client_id;
-                self.client_id_editable = client_id_editable;
-                self.sign_out(Screen::SignIn, notice, now);
-            }
-            WorkerEvent::Account(AccountUi::Setup { step, notice }) => {
-                self.sign_in_pending = false;
-                match step {
-                    // Signed in: the Soloist API Key step follows Sign In.
-                    SetupStep::SoloistKey => {
-                        self.sign_in_notice = notice;
-                        self.setup_soloist_key.clear();
-                        self.confirmation = None;
-                        self.pending_add_track_uri = None;
-                        self.back_stack.clear();
-                        self.detail_item = None;
-                        self.pressed = None;
-                        self.screen = Screen::Setup(step);
-                        self.wake(now);
-                    }
-                    SetupStep::SpotifyApp | SetupStep::ClientId => {
-                        self.sign_out(Screen::Setup(step), notice, now);
-                    }
+                clear_field,
+            } => {
+                self.playback_enabled = true;
+                self.setup_notice = notice;
+                if clear_field {
+                    self.setup_soloist_key.clear();
                 }
+                self.unavailable_notice = None;
+                self.expired_build = false;
+                self.pair_allowed = false;
+                self.pairing_active = false;
+                self.clear_playback_state();
+                self.screen = Screen::Setup;
+                self.wake(now);
             }
             WorkerEvent::SoloistKeySaved => {
                 // Pairing follows at once; the key leaves the Canvas with it.
                 self.setup_soloist_key.clear();
                 self.wake(now);
             }
-            WorkerEvent::Pasted { step, text } => {
-                if self.screen == Screen::Setup(step)
-                    && let Some(field) = self.setup_field(step)
-                {
-                    *field = text.chars().take(SETUP_TEXT_MAX).collect();
-                    self.sign_in_notice = None;
+            WorkerEvent::Pasted { text } => {
+                if self.screen == Screen::Setup {
+                    self.setup_soloist_key = text.chars().take(SETUP_TEXT_MAX).collect();
+                    self.setup_notice = None;
                 }
                 self.wake(now);
             }
-            WorkerEvent::Playback(event) => match event {
+            WorkerEvent::Playback(event) => match *event {
                 Event::Player(snapshot) => {
                     self.apply_event(&Event::Player(snapshot.clone()), now);
-                    match &self.screen {
-                        Screen::Browse(_) => {}
-                        Screen::SignIn | Screen::Pairing | Screen::Setup(_) => {}
-                        Screen::Playback | Screen::Idle => {
-                            if self.account_signed_in && self.playback_enabled {
-                                if snapshot.has_track() {
-                                    self.screen = Screen::Playback;
-                                } else {
-                                    self.screen = Screen::Idle;
-                                }
-                                self.unavailable_notice = None;
-                                self.expired_build = false;
-                                self.pair_allowed = false;
-                            }
-                        }
+                    if matches!(self.screen, Screen::Playback | Screen::Idle)
+                        && self.playback_enabled
+                    {
+                        self.screen = if snapshot.has_track() {
+                            Screen::Playback
+                        } else {
+                            Screen::Idle
+                        };
+                        self.unavailable_notice = None;
+                        self.expired_build = false;
+                        self.pair_allowed = false;
                     }
                 }
                 Event::Position(us, at) => {
@@ -674,129 +465,10 @@ impl Model {
             } => {
                 self.unavailable_notice = Some(notice);
                 self.expired_build = expired_build;
-                self.pair_allowed = pair_allowed && self.account_signed_in && self.playback_enabled;
+                self.pair_allowed = pair_allowed && self.playback_enabled;
                 self.pairing_active = false;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                if !self.screen.is_browse() {
-                    self.screen = Screen::Idle;
-                    self.player = None;
-                    self.art = None;
-                    self.art_for = None;
-                    self.seek_drag = None;
-                    self.pressed = None;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::Browse(payload) => {
-                self.confirmation = None;
-                match payload {
-                    BrowsePayload::Search {
-                        kind,
-                        query,
-                        tags,
-                        limit,
-                        offset,
-                        page,
-                    } => {
-                        self.detail_item = None;
-                        self.pending_add_track_uri = None;
-                        self.screen = Screen::Browse(BrowseView::Search {
-                            kind,
-                            query,
-                            tags,
-                            limit,
-                            offset,
-                            page,
-                        });
-                    }
-                    BrowsePayload::Library {
-                        kind,
-                        page_number,
-                        limit,
-                        page,
-                    } => {
-                        self.detail_item = None;
-                        self.pending_add_track_uri = None;
-                        self.screen = Screen::Browse(BrowseView::Library {
-                            kind,
-                            page: page_number,
-                            limit,
-                            data: page,
-                        });
-                    }
-                    BrowsePayload::Queue {
-                        page_number,
-                        limit,
-                        items,
-                        has_next,
-                    } => {
-                        self.detail_item = None;
-                        self.pending_add_track_uri = None;
-                        self.screen = Screen::Browse(BrowseView::Queue {
-                            page: page_number,
-                            limit,
-                            items,
-                            has_next,
-                        });
-                    }
-                    BrowsePayload::AlbumTracks {
-                        album_id,
-                        page_number,
-                        limit,
-                        page,
-                    } => {
-                        let album = self.detail_item.clone().filter(|item| item.id == album_id);
-                        self.screen = Screen::Browse(BrowseView::Album {
-                            album_id,
-                            page: page_number,
-                            limit,
-                            tracks: page,
-                            album,
-                        });
-                    }
-                    BrowsePayload::ArtistAlbums {
-                        artist_id,
-                        page_number,
-                        limit,
-                        page,
-                    } => {
-                        let artist = self.detail_item.clone().filter(|item| item.id == artist_id);
-                        self.pending_add_track_uri = None;
-                        self.screen = Screen::Browse(BrowseView::Artist {
-                            artist_id,
-                            page: page_number,
-                            limit,
-                            albums: page,
-                            artist,
-                        });
-                    }
-                    BrowsePayload::Playlist {
-                        playlist_id,
-                        page_number,
-                        limit,
-                        detail,
-                    } => {
-                        self.pending_add_track_uri = None;
-                        self.screen = Screen::Browse(BrowseView::Playlist {
-                            playlist_id,
-                            page: page_number,
-                            limit,
-                            detail,
-                        });
-                    }
-                    BrowsePayload::OwnPlaylists {
-                        page_number,
-                        limit,
-                        page,
-                    } => {
-                        self.screen = Screen::Browse(BrowseView::OwnPlaylistsPicker {
-                            page: page_number,
-                            limit,
-                            data: page,
-                        });
-                    }
-                }
+                self.screen = Screen::Idle;
+                self.clear_playback_state();
                 self.wake(now);
             }
             WorkerEvent::PairingStarted => {
@@ -804,10 +476,6 @@ impl Model {
                 self.pairing_active = true;
                 self.unavailable_notice = None;
                 self.expired_build = false;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
                 self.wake(now);
             }
             WorkerEvent::PairingCancelled {
@@ -818,18 +486,8 @@ impl Model {
                 self.screen = Screen::Idle;
                 self.unavailable_notice = Some(notice);
                 self.expired_build = false;
-                self.pair_allowed = pair_allowed && self.account_signed_in && self.playback_enabled;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
-                self.player = None;
-                self.art = None;
-                self.art_for = None;
-                self.browse_art = None;
-                self.browse_art_for = None;
-                self.seek_drag = None;
-                self.pressed = None;
+                self.pair_allowed = pair_allowed && self.playback_enabled;
+                self.clear_playback_state();
                 self.wake(now);
             }
             WorkerEvent::PairingFailed {
@@ -841,18 +499,8 @@ impl Model {
                 self.screen = Screen::Idle;
                 self.unavailable_notice = Some(notice);
                 self.expired_build = expired_build;
-                self.pair_allowed = pair_allowed && self.account_signed_in && self.playback_enabled;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
-                self.player = None;
-                self.art = None;
-                self.art_for = None;
-                self.browse_art = None;
-                self.browse_art_for = None;
-                self.seek_drag = None;
-                self.pressed = None;
+                self.pair_allowed = pair_allowed && self.playback_enabled;
+                self.clear_playback_state();
                 self.wake(now);
             }
             WorkerEvent::PairingSucceeded => {
@@ -861,391 +509,54 @@ impl Model {
                 self.unavailable_notice = None;
                 self.expired_build = false;
                 self.pair_allowed = false;
-                self.confirmation = None;
-                self.pending_add_track_uri = None;
-                self.back_stack.clear();
-                self.detail_item = None;
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistCreated(item) => {
-                self.pending_add_track_uri = None;
-                let playlist_id = item.id.clone();
-                self.screen = Screen::Browse(BrowseView::Playlist {
-                    playlist_id,
-                    page: 0,
-                    limit: 5,
-                    detail: PlaylistDetail {
-                        playlist: item,
-                        snapshot_id: None,
-                        items: WebPage::default(),
-                        total_items: Some(0),
-                    },
-                });
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistEdited {
-                playlist_id,
-                snapshot_id,
-            } => {
-                if let Screen::Browse(BrowseView::Playlist {
-                    playlist_id: current,
-                    detail,
-                    ..
-                }) = &mut self.screen
-                    && current == &playlist_id
-                {
-                    detail.snapshot_id = snapshot_id;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistItemAdded { playlist_id, uri } => {
-                if self.pending_add_track_uri.as_deref() == Some(uri.as_str()) {
-                    self.pending_add_track_uri = None;
-                }
-                if let Screen::Browse(BrowseView::Playlist {
-                    playlist_id: current,
-                    detail,
-                    ..
-                }) = &mut self.screen
-                    && current == &playlist_id
-                {
-                    detail.snapshot_id = None;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistItemRemoved { playlist_id, uri } => {
-                if let Screen::Browse(BrowseView::Playlist {
-                    playlist_id: current,
-                    detail,
-                    ..
-                }) = &mut self.screen
-                    && current == &playlist_id
-                {
-                    detail.items.items.retain(|item| item.uri != uri);
-                    detail.snapshot_id = None;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistItemMoved { playlist_id } => {
-                if let Screen::Browse(BrowseView::Playlist {
-                    playlist_id: current,
-                    detail,
-                    ..
-                }) = &mut self.screen
-                    && current == &playlist_id
-                {
-                    detail.snapshot_id = None;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::PlaylistCleared { playlist_id } => {
-                if let Screen::Browse(BrowseView::Playlist {
-                    playlist_id: current,
-                    detail,
-                    ..
-                }) = &mut self.screen
-                    && current == &playlist_id
-                {
-                    detail.items.items.clear();
-                    detail.total_items = Some(0);
-                    detail.snapshot_id = None;
-                }
-                self.wake(now);
-            }
-            WorkerEvent::ItemSaved { uri, saved } => {
-                self.annotate_saved(&uri, saved);
-                self.wake(now);
-            }
-            WorkerEvent::QueueBroadcast { upcoming, previous } => {
-                self.queue_upcoming = upcoming.clone();
-                self.queue_previous = previous;
-                if let Screen::Browse(BrowseView::Queue {
-                    page,
-                    items,
-                    has_next,
-                    ..
-                }) = &mut self.screen
-                    && *page == 0
-                {
-                    *items = upcoming;
-                    *has_next = false;
-                }
                 self.wake(now);
             }
         }
     }
 
-    /// Mark an item URI saved/followed in every visible page/detail.
-    fn annotate_saved(&mut self, uri: &str, saved: bool) {
-        fn annotate(items: &mut [WebItem], uri: &str, saved: bool) {
-            for item in items {
-                if item.uri == uri {
-                    item.saved = Some(saved);
-                }
-            }
-        }
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search { page, .. }) => {
-                annotate(&mut page.items, uri, saved)
-            }
-            Screen::Browse(BrowseView::Library { data, .. }) => {
-                annotate(&mut data.items, uri, saved)
-            }
-            Screen::Browse(BrowseView::Queue { items, .. }) => annotate(items, uri, saved),
-            Screen::Browse(BrowseView::Album { tracks, album, .. }) => {
-                annotate(&mut tracks.items, uri, saved);
-                if let Some(item) = album
-                    && item.uri == uri
-                {
-                    item.saved = Some(saved);
-                }
-            }
-            Screen::Browse(BrowseView::Artist { albums, artist, .. }) => {
-                annotate(&mut albums.items, uri, saved);
-                if let Some(item) = artist
-                    && item.uri == uri
-                {
-                    item.saved = Some(saved);
-                }
-            }
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                annotate(&mut detail.items.items, uri, saved);
-                if detail.playlist.uri == uri {
-                    detail.playlist.saved = Some(saved);
-                }
-            }
-            Screen::Browse(BrowseView::TrackDetail { track }) => {
-                if track.uri == uri {
-                    track.saved = Some(saved);
-                }
-            }
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { data, .. }) => {
-                annotate(&mut data.items, uri, saved);
-            }
-            Screen::Browse(BrowseView::PlaylistEditor(_)) => {}
-            Screen::SignIn
-            | Screen::Idle
-            | Screen::Playback
-            | Screen::Pairing
-            | Screen::Setup(_) => {}
-        }
-        annotate(&mut self.queue_upcoming, uri, saved);
-    }
-
-    /// Append one ASCII keyboard character to the active query or playlist
-    /// editor field. Only Latin letters, digits, space, hyphen and apostrophe
-    /// are accepted; other characters (including Thai) are ignored.
+    /// Append one ASCII keyboard character to the Soloist API Key field.
     pub fn keyboard_char(&mut self, ch: char) {
-        if !is_query_char(ch) {
+        if !is_key_char(ch) {
             return;
         }
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search { query, .. }) => {
-                if query.chars().count() < SEARCH_QUERY_MAX {
-                    query.push(ch);
-                }
-            }
-            Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
-                let field = editor.active_text_mut();
-                if field.chars().count() < SEARCH_QUERY_MAX {
-                    field.push(ch);
-                }
-            }
-            Screen::Setup(step) => {
-                let step = *step;
-                if let Some(field) = self.setup_field(step)
-                    && field.chars().count() < SETUP_TEXT_MAX
-                {
-                    field.push(ch);
-                    self.sign_in_notice = None;
-                }
-            }
-            _ => {}
+        if self.screen == Screen::Setup && self.setup_soloist_key.chars().count() < SETUP_TEXT_MAX {
+            self.setup_soloist_key.push(ch);
+            self.setup_notice = None;
         }
     }
 
-    /// One backspace deletes the last character of the active query/editor.
+    /// Delete the last character of the Soloist API Key field.
     pub fn keyboard_backspace(&mut self) {
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search { query, .. }) => {
-                query.pop();
-            }
-            Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
-                editor.active_text_mut().pop();
-            }
-            Screen::Setup(step) => {
-                let step = *step;
-                if let Some(field) = self.setup_field(step) {
-                    field.pop();
-                    self.sign_in_notice = None;
-                }
-            }
-            _ => {}
+        if self.screen == Screen::Setup {
+            self.setup_soloist_key.pop();
+            self.setup_notice = None;
         }
     }
 
-    /// Submit the active query or playlist editor. Returns the UiCommand to
-    /// send, or None when required input is blank.
+    /// Submit the Soloist API Key field when non-empty.
     pub fn keyboard_submit(&mut self) -> Option<UiCommand> {
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search {
-                kind,
-                query,
-                tags,
-                limit,
-                offset,
-                ..
-            }) => {
-                let trimmed = query.trim();
-                if trimmed.is_empty() && !tags.new && !tags.hipster {
-                    self.notice = Some((
-                        "Enter a Spotify search query or choose a tag filter".into(),
-                        self.last_activity,
-                    ));
-                    return None;
-                }
-                // A newly submitted query starts at the first result page.
-                *offset = 0;
-                Some(UiCommand::SearchPage {
-                    kind: *kind,
-                    query: query.clone(),
-                    tags: *tags,
-                    limit: (*limit).clamp(1, 10),
-                    offset: 0,
-                })
-            }
-            Screen::Browse(BrowseView::PlaylistEditor(editor)) => {
-                let name = editor.name.trim().to_owned();
-                if name.is_empty() {
-                    self.notice = Some(("Playlist name is required".into(), self.last_activity));
-                    return None;
-                }
-                if editor.public && editor.collaborative {
-                    editor.collaborative = false;
-                }
-                let description = {
-                    let trimmed = editor.description.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_owned())
-                    }
-                };
-                match editor.playlist_id.clone() {
-                    None => Some(UiCommand::CreatePlaylist {
-                        name,
-                        description,
-                        public: editor.public,
-                        collaborative: editor.collaborative,
-                    }),
-                    Some(playlist_id) => Some(UiCommand::EditPlaylist {
-                        playlist_id,
-                        name,
-                        description,
-                        public: Some(editor.public),
-                        collaborative: Some(editor.collaborative),
-                    }),
-                }
-            }
-            Screen::Setup(step) => {
-                let step = *step;
-                self.setup_next(step).into_iter().next()
-            }
-            _ => None,
-        }
-    }
-
-    /// The Setup Step's field the touch keyboard and PASTE edit.
-    fn setup_field(&mut self, step: SetupStep) -> Option<&mut String> {
-        match step {
-            SetupStep::ClientId => Some(&mut self.setup_client_id),
-            SetupStep::SoloistKey => Some(&mut self.setup_soloist_key),
-            SetupStep::SpotifyApp => None,
-        }
-    }
-
-    /// Whether NEXT on the current Setup Screen has what the step needs.
-    pub fn setup_next_ready(&self) -> bool {
-        match &self.screen {
-            Screen::Setup(SetupStep::SpotifyApp) => true,
-            Screen::Setup(SetupStep::ClientId) => {
-                crate::config::is_client_id(self.setup_client_id.trim())
-            }
-            Screen::Setup(SetupStep::SoloistKey) => !self.setup_soloist_key.trim().is_empty(),
-            _ => false,
-        }
-    }
-
-    /// NEXT, or the keyboard's submit, on `step`: move on to the next Setup
-    /// Step, or hand the entered text to the worker once the step is complete.
-    fn setup_next(&mut self, step: SetupStep) -> Vec<UiCommand> {
-        if self.screen != Screen::Setup(step) || !self.setup_next_ready() {
-            return Vec::new();
-        }
-        match step {
-            SetupStep::SpotifyApp => {
-                self.sign_in_notice = None;
-                self.screen = Screen::Setup(SetupStep::ClientId);
-                Vec::new()
-            }
-            SetupStep::ClientId => vec![UiCommand::SaveClientId {
-                client_id: self.setup_client_id.trim().to_owned(),
-            }],
-            SetupStep::SoloistKey => vec![UiCommand::SaveSoloistKey {
-                key: self.setup_soloist_key.trim().to_owned(),
-            }],
-        }
-    }
-
-    /// BACK on a Setup Screen: Sign In returns to Client ID, giving up a
-    /// sign-in attempt still awaited, and Client ID returns to Spotify App.
-    /// A Client ID pinned in config has no step to return to.
-    fn setup_back(&mut self) -> Option<Vec<UiCommand>> {
-        let previous = match &self.screen {
-            Screen::SignIn if self.client_id_editable => SetupStep::ClientId,
-            Screen::Setup(SetupStep::ClientId) => SetupStep::SpotifyApp,
-            _ => return None,
-        };
-        let commands = if self.sign_in_pending {
-            vec![UiCommand::CancelSignIn]
+        if self.screen == Screen::Setup {
+            self.setup_next()
         } else {
-            Vec::new()
-        };
-        self.sign_in_pending = false;
-        self.sign_in_notice = None;
-        self.screen = Screen::Setup(previous);
-        Some(commands)
+            None
+        }
     }
 
-    /// No Account is signed in: drop everything a session held and show
-    /// `screen`, which carries `notice` in its header.
-    fn sign_out(&mut self, screen: Screen, notice: Option<String>, now: Instant) {
-        self.account_signed_in = false;
-        self.playback_enabled = false;
-        self.sign_in_pending = false;
-        self.sign_in_notice = notice;
-        self.unavailable_notice = None;
-        self.expired_build = false;
-        self.pair_allowed = false;
-        self.pairing_active = false;
-        self.setup_soloist_key.clear();
-        self.confirmation = None;
-        self.pending_add_track_uri = None;
-        self.back_stack.clear();
-        self.detail_item = None;
-        self.screen = screen;
-        self.player = None;
-        self.art = None;
-        self.art_for = None;
-        self.browse_art = None;
-        self.browse_art_for = None;
-        self.seek_drag = None;
-        self.pressed = None;
-        self.wake(now);
+    /// Whether NEXT on the Soloist API Key Setup Screen has what it needs.
+    pub fn setup_next_ready(&self) -> bool {
+        self.screen == Screen::Setup && !self.setup_soloist_key.trim().is_empty()
     }
 
-    /// Activate a playground field, toggle playlist privacy/collaboration, or
-    /// perform a screen touch hit. Playback transport hits still use [`press`].
+    fn setup_next(&mut self) -> Option<UiCommand> {
+        if !self.setup_next_ready() {
+            return None;
+        }
+        Some(UiCommand::SaveSoloistKey {
+            key: self.setup_soloist_key.trim().to_owned(),
+        })
+    }
+
+    /// Handle a non-transport screen touch hit.
     pub fn press_screen(&mut self, hit: Hit, now: Instant) -> Vec<UiCommand> {
         self.wake(now);
         if !matches!(
@@ -1255,52 +566,29 @@ impl Model {
             self.pressed = Some(hit);
         }
         match hit {
-            Hit::SignIn => {
-                if matches!(self.screen, Screen::SignIn)
-                    && !self.account_signed_in
-                    && !self.sign_in_pending
-                {
-                    self.sign_in_pending = true;
-                    vec![UiCommand::SignIn]
-                } else {
-                    Vec::new()
-                }
-            }
-            Hit::Logout => {
-                let logout_shown = match &self.screen {
-                    Screen::Browse(_) => self.confirmation.is_none(),
-                    Screen::Playback | Screen::Idle => true,
-                    Screen::SignIn | Screen::Pairing | Screen::Setup(_) => false,
-                };
-                if self.account_signed_in && logout_shown {
-                    vec![UiCommand::Logout]
+            Hit::Reset => {
+                if self.playback_enabled && matches!(self.screen, Screen::Playback | Screen::Idle) {
+                    vec![UiCommand::Reset]
                 } else {
                     Vec::new()
                 }
             }
             Hit::Pair => {
-                if matches!(self.screen, Screen::Idle)
-                    && self.account_signed_in
-                    && self.playback_enabled
-                    && self.pair_allowed
-                {
+                if self.screen == Screen::Idle && self.playback_enabled && self.pair_allowed {
                     vec![UiCommand::Pair]
                 } else {
                     Vec::new()
                 }
             }
             Hit::CancelPair => {
-                if matches!(self.screen, Screen::Pairing) {
+                if self.screen == Screen::Pairing {
                     vec![UiCommand::CancelPair]
                 } else {
                     Vec::new()
                 }
             }
             Hit::SoloistKey => {
-                if !matches!(self.screen, Screen::Idle)
-                    || !self.account_signed_in
-                    || !self.playback_enabled
-                {
+                if self.screen != Screen::Idle || !self.playback_enabled {
                     return Vec::new();
                 }
                 if self.expired_build {
@@ -1308,57 +596,36 @@ impl Model {
                         crate::spotify::soloist::DOWNLOADS_URL.into(),
                     )]
                 } else if self.pair_allowed {
-                    // The Idle Screen's way back into Setup: replace the key.
-                    self.sign_in_notice = None;
+                    self.setup_notice = None;
                     self.setup_soloist_key.clear();
-                    self.screen = Screen::Setup(SetupStep::SoloistKey);
+                    self.screen = Screen::Setup;
                     Vec::new()
                 } else {
                     Vec::new()
                 }
             }
-            Hit::SetupNext => match &self.screen {
-                Screen::Setup(step) => self.setup_next(*step),
-                _ => Vec::new(),
-            },
-            Hit::Paste => match &self.screen {
-                Screen::Setup(step @ (SetupStep::ClientId | SetupStep::SoloistKey)) => {
-                    vec![UiCommand::Paste { step: *step }]
+            Hit::SetupNext => self.setup_next().into_iter().collect(),
+            Hit::Paste => {
+                if self.screen == Screen::Setup {
+                    vec![UiCommand::Paste]
+                } else {
+                    Vec::new()
                 }
-                _ => Vec::new(),
-            },
+            }
             Hit::Skip => {
-                if matches!(self.screen, Screen::Setup(SetupStep::SoloistKey)) {
+                if self.screen == Screen::Setup {
                     self.setup_soloist_key.clear();
-                    self.sign_in_notice = None;
+                    self.setup_notice = None;
                     self.screen = Screen::Idle;
                     vec![UiCommand::SkipSoloistKey]
                 } else {
                     Vec::new()
                 }
             }
-            Hit::OpenAppDashboard => {
-                if matches!(self.screen, Screen::Setup(SetupStep::SpotifyApp)) {
-                    vec![UiCommand::OpenUrl(
-                        crate::spotify::service::CREATE_APP_URL.into(),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
             Hit::OpenSoloistDashboard => {
-                if matches!(self.screen, Screen::Setup(SetupStep::SoloistKey)) {
+                if self.screen == Screen::Setup {
                     vec![UiCommand::OpenUrl(
                         crate::spotify::soloist::DASHBOARD_URL.into(),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
-            Hit::CopyUri => {
-                if matches!(self.screen, Screen::Setup(SetupStep::SpotifyApp)) {
-                    vec![UiCommand::CopyText(
-                        crate::spotify::auth::REGISTERED_REDIRECT_URI.into(),
                     )]
                 } else {
                     Vec::new()
@@ -1367,70 +634,6 @@ impl Model {
             Hit::LinkBack => vec![UiCommand::OpenSpotify {
                 installed: self.spotify_installed,
             }],
-            Hit::PlaybackTab => {
-                if matches!(
-                    self.screen,
-                    Screen::Browse(
-                        BrowseView::Search { .. }
-                            | BrowseView::Library { .. }
-                            | BrowseView::Queue { .. }
-                    )
-                ) {
-                    self.back_stack.clear();
-                    self.detail_item = None;
-                    self.confirmation = None;
-                    self.screen = if self.account_signed_in
-                        && self.playback_enabled
-                        && self.player.as_ref().is_some_and(Snapshot::has_track)
-                    {
-                        Screen::Playback
-                    } else {
-                        Screen::Idle
-                    };
-                }
-                Vec::new()
-            }
-            Hit::BrowseTab(tab) => {
-                if matches!(
-                    self.screen,
-                    Screen::Browse(_) | Screen::Playback | Screen::Idle
-                ) {
-                    self.open_browse_tab(tab)
-                } else {
-                    Vec::new()
-                }
-            }
-            Hit::MusicTab(kind) => self.search_kind(kind),
-            Hit::TagNew => self.search_tag(true),
-            Hit::TagHipster => self.search_tag(false),
-            Hit::BrowseItem(index) => self.open_browse_item(index),
-            Hit::PagePrev => self.page_prev(),
-            Hit::PageNext => self.page_next(),
-            Hit::PageSize(size) => self.page_size(size),
-            Hit::Back => {
-                if let Some(commands) = self.setup_back() {
-                    return commands;
-                }
-                if !self.screen.is_browse() {
-                    return Vec::new();
-                }
-                let leaving_picker = matches!(
-                    self.screen,
-                    Screen::Browse(BrowseView::OwnPlaylistsPicker { .. })
-                );
-                if let Some(previous) = self.back_stack.pop() {
-                    self.screen = previous;
-                    if leaving_picker {
-                        self.pending_add_track_uri = None;
-                    }
-                    if self.screen.is_browse() {
-                        self.confirmation = None;
-                    }
-                } else {
-                    self.open_browse_tab(BrowseTab::Search);
-                }
-                Vec::new()
-            }
             Hit::Key(ch) => {
                 self.keyboard_char(ch);
                 Vec::new()
@@ -1440,74 +643,6 @@ impl Model {
                 Vec::new()
             }
             Hit::Submit => self.keyboard_submit().into_iter().collect(),
-            Hit::EditorName => {
-                if let Screen::Browse(BrowseView::PlaylistEditor(editor)) = &mut self.screen {
-                    editor.active_field = EditorField::Name;
-                }
-                Vec::new()
-            }
-            Hit::EditorDescription => {
-                if let Screen::Browse(BrowseView::PlaylistEditor(editor)) = &mut self.screen {
-                    editor.active_field = EditorField::Description;
-                }
-                Vec::new()
-            }
-            Hit::TogglePublic => {
-                if let Screen::Browse(BrowseView::PlaylistEditor(editor)) = &mut self.screen {
-                    editor.public = !editor.public;
-                    if editor.public {
-                        editor.collaborative = false;
-                    }
-                }
-                Vec::new()
-            }
-            Hit::ToggleCollaborative => {
-                if let Screen::Browse(BrowseView::PlaylistEditor(editor)) = &mut self.screen {
-                    if editor.public {
-                        editor.collaborative = false;
-                    } else {
-                        editor.collaborative = !editor.collaborative;
-                    }
-                }
-                Vec::new()
-            }
-            Hit::TrackPlay => self.track_uri_action(|uri| UiCommand::PlayUri { uri }),
-            Hit::TrackQueue => self.track_uri_action(|uri| UiCommand::AddToQueue { uri }),
-            Hit::TrackAddPlaylist => self.open_own_playlists_picker(),
-            Hit::TrackSaveToggle => self.saved_item_action(true),
-            Hit::TrackRemoveToggle => self.saved_item_action(false),
-            Hit::AlbumPlay => self.album_uri_action(|uri| UiCommand::PlayUri { uri }),
-            Hit::AlbumSaveToggle => self.saved_item_action(true),
-            Hit::AlbumRemoveToggle => self.saved_item_action(false),
-            Hit::ArtistFollowToggle => self.follow_action(true),
-            Hit::ArtistUnfollowToggle => self.follow_action(false),
-            Hit::PlaylistPlay => self.playlist_uri_action(|uri| UiCommand::PlayUri { uri }),
-            Hit::PlaylistSaveToggle => self.playlist_save_action(),
-            Hit::PlaylistRemoveToggle => self.playlist_remove_action(),
-            Hit::PlaylistEdit => self.edit_playlist_action(),
-            Hit::PlaylistDelete => self.confirm_playlist_delete(),
-            Hit::PlaylistClear => self.confirm_playlist_clear(),
-            Hit::PlaylistItemRemove(index) => self.confirm_playlist_item_remove(index),
-            Hit::PlaylistItemMoveUp(index) => self.move_playlist_item(index, true),
-            Hit::PlaylistItemMoveDown(index) => self.move_playlist_item(index, false),
-            Hit::CreatePlaylist => self.open_create_editor(),
-            Hit::EditOwnPlaylist(index) => self.open_edit_editor(index),
-            Hit::Confirm => {
-                if self.screen.is_browse() {
-                    self.confirmation
-                        .take()
-                        .map(|confirm| vec![confirm.action])
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            }
-            Hit::ConfirmCancel => {
-                if self.screen.is_browse() {
-                    self.confirmation = None;
-                }
-                Vec::new()
-            }
             Hit::MediaFormat(format) => {
                 self.set_media(format, now);
                 Vec::new()
@@ -1517,747 +652,6 @@ impl Model {
                 Vec::new()
             }
             Hit::Prev | Hit::Play | Hit::Next | Hit::Shuffle | Hit::Repeat | Hit::Hp => Vec::new(),
-        }
-    }
-
-    fn track_uri_action(&self, make: impl FnOnce(String) -> UiCommand) -> Vec<UiCommand> {
-        match &self.screen {
-            Screen::Browse(BrowseView::TrackDetail { track }) => {
-                vec![make(track.uri.clone())]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn album_uri_action(&self, make: impl FnOnce(String) -> UiCommand) -> Vec<UiCommand> {
-        match &self.screen {
-            Screen::Browse(BrowseView::Album {
-                album: Some(item), ..
-            }) => {
-                vec![make(item.uri.clone())]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn playlist_uri_action(&self, make: impl FnOnce(String) -> UiCommand) -> Vec<UiCommand> {
-        match &self.screen {
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                vec![make(detail.playlist.uri.clone())]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn saved_item_action(&mut self, save: bool) -> Vec<UiCommand> {
-        let uri = match &self.screen {
-            Screen::Browse(BrowseView::TrackDetail { track }) => Some(track.uri.clone()),
-            Screen::Browse(BrowseView::Album {
-                album: Some(item), ..
-            }) => Some(item.uri.clone()),
-            _ => None,
-        };
-        let Some(uri) = uri else {
-            return Vec::new();
-        };
-        if save {
-            vec![UiCommand::SaveLibrary { uris: vec![uri] }]
-        } else {
-            self.confirmation = Some(Confirmation {
-                prompt: format!("Remove {uri} from Library?"),
-                action: UiCommand::RemoveLibrary { uris: vec![uri] },
-            });
-            Vec::new()
-        }
-    }
-
-    fn follow_action(&mut self, follow: bool) -> Vec<UiCommand> {
-        let uri = match &self.screen {
-            Screen::Browse(BrowseView::Artist {
-                artist: Some(item), ..
-            }) => Some(item.uri.clone()),
-            _ => None,
-        };
-        let Some(uri) = uri else {
-            return Vec::new();
-        };
-        if follow {
-            vec![UiCommand::SaveLibrary { uris: vec![uri] }]
-        } else {
-            self.confirmation = Some(Confirmation {
-                prompt: format!("Unfollow artist {uri}?"),
-                action: UiCommand::RemoveLibrary { uris: vec![uri] },
-            });
-            Vec::new()
-        }
-    }
-
-    fn playlist_save_action(&self) -> Vec<UiCommand> {
-        match &self.screen {
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => vec![UiCommand::SaveLibrary {
-                uris: vec![detail.playlist.uri.clone()],
-            }],
-            _ => Vec::new(),
-        }
-    }
-
-    fn playlist_remove_action(&mut self) -> Vec<UiCommand> {
-        let uri = match &self.screen {
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                Some(detail.playlist.uri.clone())
-            }
-            _ => None,
-        };
-        if let Some(uri) = uri {
-            self.confirmation = Some(Confirmation {
-                prompt: format!("Unfollow playlist {uri}?"),
-                action: UiCommand::RemoveLibrary { uris: vec![uri] },
-            });
-        }
-        Vec::new()
-    }
-
-    fn edit_playlist_action(&mut self) -> Vec<UiCommand> {
-        let item = match &self.screen {
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => Some(detail.playlist.clone()),
-            _ => None,
-        };
-        if let Some(item) = item {
-            self.back_stack.push(self.screen.clone());
-            self.screen = Screen::Browse(BrowseView::PlaylistEditor(PlaylistEditor::edit(&item)));
-        }
-        Vec::new()
-    }
-
-    fn confirm_playlist_delete(&mut self) -> Vec<UiCommand> {
-        let uri = match &self.screen {
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                Some(detail.playlist.uri.clone())
-            }
-            _ => None,
-        };
-        if let Some(uri) = uri {
-            self.confirmation = Some(Confirmation {
-                prompt: format!("Delete/unfollow playlist {uri}?"),
-                action: UiCommand::RemoveLibrary { uris: vec![uri] },
-            });
-        }
-        Vec::new()
-    }
-
-    fn confirm_playlist_clear(&mut self) -> Vec<UiCommand> {
-        let Some(playlist_id) = (match &self.screen {
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                detail,
-                ..
-            }) => Some((playlist_id.clone(), detail.playlist.name.clone())),
-            _ => None,
-        }) else {
-            return Vec::new();
-        };
-        let (playlist_id, name) = playlist_id;
-        self.confirmation = Some(Confirmation {
-            prompt: format!("Clear playlist {name}? All items will be replaced."),
-            action: UiCommand::PlaylistClearItems { playlist_id },
-        });
-        Vec::new()
-    }
-
-    fn confirm_playlist_item_remove(&mut self, index: usize) -> Vec<UiCommand> {
-        let data = match &self.screen {
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                detail,
-                ..
-            }) => detail.items.items.get(index).map(|item| {
-                (
-                    playlist_id.clone(),
-                    item.name.clone(),
-                    item.uri.clone(),
-                    detail.snapshot_id.clone(),
-                )
-            }),
-            _ => None,
-        };
-        if let Some((playlist_id, name, uri, snapshot_id)) = data {
-            self.confirmation = Some(Confirmation {
-                prompt: format!("Remove {name} from playlist?"),
-                action: UiCommand::PlaylistRemoveItem {
-                    playlist_id,
-                    uri,
-                    snapshot_id,
-                },
-            });
-        }
-        Vec::new()
-    }
-
-    fn move_playlist_item(&mut self, index: usize, up: bool) -> Vec<UiCommand> {
-        let data = match &self.screen {
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                detail,
-                ..
-            }) => {
-                let Some(item) = detail.items.items.get(index) else {
-                    return Vec::new();
-                };
-                let raw_index = item.playlist_index.unwrap_or(index);
-                let total_items = detail.total_items.unwrap_or(detail.items.items.len());
-                if up && raw_index == 0 {
-                    return Vec::new();
-                }
-                if !up && raw_index + 1 >= total_items.max(1) {
-                    return Vec::new();
-                }
-                Some((
-                    playlist_id.clone(),
-                    raw_index,
-                    total_items,
-                    detail.snapshot_id.clone(),
-                ))
-            }
-            _ => None,
-        };
-        let Some((playlist_id, raw_index, total_items, snapshot_id)) = data else {
-            return Vec::new();
-        };
-        vec![UiCommand::PlaylistMoveItem {
-            playlist_id,
-            index: raw_index,
-            total_items,
-            up,
-            snapshot_id,
-        }]
-    }
-
-    fn open_own_playlists_picker(&mut self) -> Vec<UiCommand> {
-        let uri = match &self.screen {
-            Screen::Browse(BrowseView::TrackDetail { track }) => track.uri.clone(),
-            _ => return Vec::new(),
-        };
-        self.pending_add_track_uri = Some(uri);
-        self.back_stack.push(self.screen.clone());
-        self.screen = Screen::Browse(BrowseView::OwnPlaylistsPicker {
-            page: 0,
-            limit: 5,
-            data: WebPage::default(),
-        });
-        vec![UiCommand::OwnPlaylistsPicker { page: 0, limit: 5 }]
-    }
-
-    fn open_create_editor(&mut self) -> Vec<UiCommand> {
-        self.back_stack.push(self.screen.clone());
-        self.screen = Screen::Browse(BrowseView::PlaylistEditor(PlaylistEditor::create()));
-        Vec::new()
-    }
-
-    fn open_edit_editor(&mut self, index: usize) -> Vec<UiCommand> {
-        let item = match &self.screen {
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { data, .. }) => {
-                data.items.get(index).cloned()
-            }
-            _ => None,
-        };
-        if let Some(item) = item {
-            self.back_stack.push(self.screen.clone());
-            self.screen = Screen::Browse(BrowseView::PlaylistEditor(PlaylistEditor::edit(&item)));
-        }
-        Vec::new()
-    }
-
-    fn open_browse_tab(&mut self, tab: BrowseTab) -> Vec<UiCommand> {
-        if !self.account_signed_in {
-            return Vec::new();
-        }
-        self.back_stack.clear();
-        self.detail_item = None;
-        self.confirmation = None;
-        self.pending_add_track_uri = None;
-        match tab {
-            BrowseTab::Search => {
-                self.screen = Screen::Browse(BrowseView::Search {
-                    kind: MusicKind::Track,
-                    query: String::new(),
-                    tags: SearchTags::default(),
-                    limit: 5,
-                    offset: 0,
-                    page: WebPage::default(),
-                });
-                Vec::new()
-            }
-            BrowseTab::Library => {
-                self.screen = Screen::Browse(BrowseView::Library {
-                    kind: MusicKind::Track,
-                    page: 0,
-                    limit: 5,
-                    data: WebPage::default(),
-                });
-                vec![UiCommand::LibraryPage {
-                    kind: MusicKind::Track,
-                    page: 0,
-                    limit: 5,
-                }]
-            }
-            BrowseTab::Queue => {
-                self.screen = Screen::Browse(BrowseView::Queue {
-                    page: 0,
-                    limit: 5,
-                    items: Vec::new(),
-                    has_next: false,
-                });
-                vec![UiCommand::QueuePage { page: 0, limit: 5 }]
-            }
-        }
-    }
-
-    fn search_kind(&mut self, kind: MusicKind) -> Vec<UiCommand> {
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search {
-                kind: current,
-                query,
-                tags,
-                limit,
-                offset,
-                ..
-            }) => {
-                *current = kind;
-                let query = query.clone();
-                let tags = *tags;
-                let clamped_limit = (*limit).clamp(1, 10);
-                let clamped_offset = (*offset).min(1000u32.saturating_sub(clamped_limit));
-                *limit = clamped_limit;
-                *offset = clamped_offset;
-                vec![UiCommand::SearchPage {
-                    kind,
-                    query,
-                    tags,
-                    limit: clamped_limit,
-                    offset: clamped_offset,
-                }]
-            }
-            Screen::Browse(BrowseView::Library {
-                kind: current,
-                page,
-                limit,
-                ..
-            }) => {
-                *current = kind;
-                vec![UiCommand::LibraryPage {
-                    kind,
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn search_tag(&mut self, new_tag: bool) -> Vec<UiCommand> {
-        if let Screen::Browse(BrowseView::Search {
-            kind,
-            query,
-            tags,
-            limit,
-            offset,
-            ..
-        }) = &mut self.screen
-        {
-            if new_tag {
-                tags.new = !tags.new;
-            } else {
-                tags.hipster = !tags.hipster;
-            }
-            return vec![UiCommand::SearchPage {
-                kind: *kind,
-                query: query.clone(),
-                tags: *tags,
-                limit: (*limit).clamp(1, 10),
-                offset: (*offset).min(1000u32.saturating_sub((*limit).clamp(1, 10))),
-            }];
-        }
-        Vec::new()
-    }
-
-    fn page_prev(&mut self) -> Vec<UiCommand> {
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search {
-                kind,
-                query,
-                tags,
-                limit,
-                offset,
-                ..
-            }) => {
-                let clamped_limit = (*limit).clamp(1, 10);
-                *limit = clamped_limit;
-                let new_offset = (*offset).saturating_sub(clamped_limit);
-                *offset = new_offset;
-                vec![UiCommand::SearchPage {
-                    kind: *kind,
-                    query: query.clone(),
-                    tags: *tags,
-                    limit: clamped_limit,
-                    offset: new_offset,
-                }]
-            }
-            Screen::Browse(BrowseView::Library {
-                kind, page, limit, ..
-            }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::LibraryPage {
-                    kind: *kind,
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Queue { page, limit, .. }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::QueuePage {
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Album {
-                album_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::AlbumTracks {
-                    album_id: album_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Artist {
-                artist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::ArtistAlbums {
-                    artist_id: artist_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::PlaylistDetail {
-                    playlist_id: playlist_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { page, limit, .. }) => {
-                *page = page.saturating_sub(1);
-                vec![UiCommand::OwnPlaylistsPicker {
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn page_next(&mut self) -> Vec<UiCommand> {
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search {
-                kind,
-                query,
-                tags,
-                limit,
-                offset,
-                ..
-            }) => {
-                let clamped_limit = (*limit).clamp(1, 10);
-                *limit = clamped_limit;
-                let new_offset = (*offset)
-                    .saturating_add(clamped_limit)
-                    .min(1000u32.saturating_sub(clamped_limit));
-                *offset = new_offset;
-                vec![UiCommand::SearchPage {
-                    kind: *kind,
-                    query: query.clone(),
-                    tags: *tags,
-                    limit: clamped_limit,
-                    offset: new_offset,
-                }]
-            }
-            Screen::Browse(BrowseView::Library {
-                kind, page, limit, ..
-            }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::LibraryPage {
-                    kind: *kind,
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Queue { page, limit, .. }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::QueuePage {
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Album {
-                album_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::AlbumTracks {
-                    album_id: album_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Artist {
-                artist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::ArtistAlbums {
-                    artist_id: artist_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::PlaylistDetail {
-                    playlist_id: playlist_id.clone(),
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { page, limit, .. }) => {
-                *page = (*page).saturating_add(1);
-                vec![UiCommand::OwnPlaylistsPicker {
-                    page: *page,
-                    limit: (*limit).clamp(1, 10),
-                }]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn page_size(&mut self, size: u32) -> Vec<UiCommand> {
-        let requested = size.clamp(1, 10);
-        match &mut self.screen {
-            Screen::Browse(BrowseView::Search {
-                kind,
-                query,
-                tags,
-                limit: current,
-                offset,
-                ..
-            }) => {
-                *current = requested;
-                let new_offset = (*offset).min(1000u32.saturating_sub(requested));
-                *offset = new_offset;
-                vec![UiCommand::SearchPage {
-                    kind: *kind,
-                    query: query.clone(),
-                    tags: *tags,
-                    limit: requested,
-                    offset: new_offset,
-                }]
-            }
-            Screen::Browse(BrowseView::Library {
-                kind, page, limit, ..
-            }) => {
-                *limit = requested;
-                vec![UiCommand::LibraryPage {
-                    kind: *kind,
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            Screen::Browse(BrowseView::Queue { page, limit, .. }) => {
-                *limit = requested;
-                vec![UiCommand::QueuePage {
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            Screen::Browse(BrowseView::Album {
-                album_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *limit = requested;
-                vec![UiCommand::AlbumTracks {
-                    album_id: album_id.clone(),
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            Screen::Browse(BrowseView::Artist {
-                artist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *limit = requested;
-                vec![UiCommand::ArtistAlbums {
-                    artist_id: artist_id.clone(),
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            Screen::Browse(BrowseView::Playlist {
-                playlist_id,
-                page,
-                limit,
-                ..
-            }) => {
-                *limit = requested;
-                vec![UiCommand::PlaylistDetail {
-                    playlist_id: playlist_id.clone(),
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { page, limit, .. }) => {
-                *limit = requested;
-                vec![UiCommand::OwnPlaylistsPicker {
-                    page: *page,
-                    limit: requested,
-                }]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn open_browse_item(&mut self, index: usize) -> Vec<UiCommand> {
-        let item = match &self.screen {
-            Screen::Browse(BrowseView::Search { page, .. }) => page.items.get(index).cloned(),
-            Screen::Browse(BrowseView::Library { data, .. }) => data.items.get(index).cloned(),
-            Screen::Browse(BrowseView::Queue { items, .. }) => items.get(index).cloned(),
-            Screen::Browse(BrowseView::Album { tracks, .. }) => tracks.items.get(index).cloned(),
-            Screen::Browse(BrowseView::Artist { albums, .. }) => albums.items.get(index).cloned(),
-            Screen::Browse(BrowseView::Playlist { detail, .. }) => {
-                detail.items.items.get(index).cloned()
-            }
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { data, .. }) => {
-                data.items.get(index).cloned()
-            }
-            _ => None,
-        };
-        let Some(item) = item else {
-            return Vec::new();
-        };
-        let current = self.screen.clone();
-        if matches!(
-            current,
-            Screen::Browse(BrowseView::OwnPlaylistsPicker { .. })
-        ) {
-            let Some(track_uri) = self.pending_add_track_uri.take() else {
-                return Vec::new();
-            };
-            self.back_stack.push(current);
-            let playlist_id = item.id.clone();
-            self.screen = Screen::Browse(BrowseView::Playlist {
-                playlist_id: playlist_id.clone(),
-                page: 0,
-                limit: 5,
-                detail: PlaylistDetail {
-                    playlist: item.clone(),
-                    snapshot_id: item.snapshot_id.clone(),
-                    items: WebPage::default(),
-                    total_items: None,
-                },
-            });
-            return vec![
-                UiCommand::PlaylistAddItem {
-                    playlist_id,
-                    uri: track_uri,
-                },
-                UiCommand::PlaylistDetail {
-                    playlist_id: item.id,
-                    page: 0,
-                    limit: 5,
-                },
-            ];
-        }
-        self.back_stack.push(current);
-        match item.kind {
-            MusicKind::Track => {
-                self.detail_item = None;
-                self.screen = Screen::Browse(BrowseView::TrackDetail { track: item });
-                Vec::new()
-            }
-            MusicKind::Album => {
-                let album_id = item.id.clone();
-                self.detail_item = Some(item.clone());
-                self.screen = Screen::Browse(BrowseView::Album {
-                    album_id: album_id.clone(),
-                    page: 0,
-                    limit: 5,
-                    tracks: WebPage::default(),
-                    album: Some(item),
-                });
-                vec![UiCommand::AlbumTracks {
-                    album_id,
-                    page: 0,
-                    limit: 5,
-                }]
-            }
-            MusicKind::Artist => {
-                let artist_id = item.id.clone();
-                self.detail_item = Some(item.clone());
-                self.screen = Screen::Browse(BrowseView::Artist {
-                    artist_id: artist_id.clone(),
-                    page: 0,
-                    limit: 5,
-                    albums: WebPage::default(),
-                    artist: Some(item),
-                });
-                vec![UiCommand::ArtistAlbums {
-                    artist_id,
-                    page: 0,
-                    limit: 5,
-                }]
-            }
-            MusicKind::Playlist => {
-                let playlist_id = item.id.clone();
-                self.screen = Screen::Browse(BrowseView::Playlist {
-                    playlist_id: playlist_id.clone(),
-                    page: 0,
-                    limit: 5,
-                    detail: PlaylistDetail {
-                        playlist: item.clone(),
-                        snapshot_id: item.snapshot_id.clone(),
-                        items: WebPage::default(),
-                        total_items: None,
-                    },
-                });
-                vec![UiCommand::PlaylistDetail {
-                    playlist_id,
-                    page: 0,
-                    limit: 5,
-                }]
-            }
         }
     }
 
@@ -2287,8 +681,6 @@ impl Model {
                 self.player = None;
                 self.art = None;
                 self.art_for = None;
-                self.browse_art = None;
-                self.browse_art_for = None;
                 self.seek_drag = None;
                 self.pressed = None;
                 self.wake(now);
@@ -2401,7 +793,6 @@ impl Model {
         if self.listening.level().0 > level_before {
             self.spawn_level_up_particles();
         }
-        // Smooth transitions for dim, media switch, track slide-in and XP flash.
         let dim_target = if self.state(now) == State::Dimmed {
             0.2
         } else {
@@ -2415,7 +806,6 @@ impl Model {
         self.track_anim = (self.track_anim + dt * 4.5).min(1.0);
         self.xp_flash = (self.xp_flash - dt * 1.4).max(0.0);
 
-        // The media deck spins up and winds down rather than stopping dead.
         let target = if playing {
             self.media.spin_speed()
         } else {
@@ -2425,7 +815,6 @@ impl Model {
         self.record_speed += (target - self.record_speed) * (dt * accel).min(1.0);
         self.record_angle = (self.record_angle + self.record_speed * dt) % std::f32::consts::TAU;
 
-        // Bars jump up fast and fall smoothly; peak caps fall with gravity.
         let mut bass_sum = 0.0f32;
         for i in 0..BANDS {
             let level = self.spectrum.level[i];
@@ -2453,7 +842,6 @@ impl Model {
         };
         self.beat_pulse += (bass_target - self.beat_pulse) * (dt * 14.0).min(1.0);
 
-        // Advance celebratory pixel confetti particles.
         for p in &mut self.particles {
             p.x += p.vx * dt;
             p.y += p.vy * dt;
@@ -2472,9 +860,8 @@ impl Model {
     }
 }
 
-/// Plain ASCII query/playlist-editor keyboard characters: Latin letters,
-/// digits, space, hyphen and apostrophe. Thai and extra punctuation defer.
-pub fn is_query_char(ch: char) -> bool {
+/// Plain ASCII touch-keyboard characters for the Soloist API Key field.
+pub fn is_key_char(ch: char) -> bool {
     ch.is_ascii_alphabetic() || ch.is_ascii_digit() || ch == ' ' || ch == '-' || ch == '\''
 }
 
@@ -2502,8 +889,8 @@ mod tests {
         at: Instant,
     ) -> Snapshot {
         Snapshot {
-            name: "org.mpris.MediaPlayer2.chromium.instance1".into(),
-            identity: "Chrome".into(),
+            name: "org.mpris.MediaPlayer2.pixamp".into(),
+            identity: "Pixamp".into(),
             track: Track {
                 title: Some("ฟ้าจางจำ".into()),
                 artists: vec!["Pixamp".into()],
@@ -2677,109 +1064,48 @@ mod tests {
         assert_eq!(m.last_activity, now + Duration::from_secs(600));
     }
 
-    fn setup_model(screen: Screen) -> Model {
-        let mut m = Model::new(
-            crate::palette::derive(&theme::fallback()),
-            0.0,
-            Instant::now(),
-        );
-        m.screen = screen;
-        m
-    }
-
     #[test]
-    fn setup_next_hands_over_only_a_complete_step() {
-        let mut m = setup_model(Screen::Setup(SetupStep::SpotifyApp));
-        let now = m.last_activity;
-        assert_eq!(m.press_screen(Hit::SetupNext, now), Vec::<UiCommand>::new());
-        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
-        m.setup_client_id = "abc".into();
+    fn setup_handles_key_entry_skip_downloads_and_reset() {
+        let now = Instant::now();
+        let mut m = Model::new(crate::palette::derive(&theme::fallback()), 0.0, now);
+        m.apply_worker_event(
+            &WorkerEvent::Setup {
+                notice: None,
+                clear_field: true,
+            },
+            now,
+        );
+        assert_eq!(m.screen, Screen::Setup);
         assert!(!m.setup_next_ready());
         assert_eq!(m.press_screen(Hit::SetupNext, now), Vec::<UiCommand>::new());
-        let id = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(m.press_screen(Hit::Paste, now), vec![UiCommand::Paste]);
         m.apply_worker_event(
             &WorkerEvent::Pasted {
-                step: SetupStep::ClientId,
-                text: format!("  {id}\n"),
+                text: "  k3y-abc ".into(),
             },
             now,
         );
-        assert_eq!(
-            m.press_screen(Hit::SetupNext, now),
-            vec![UiCommand::SaveClientId {
-                client_id: id.into()
-            }]
-        );
-        // A paste meant for another step leaves this screen's field alone.
-        m.screen = Screen::Setup(SetupStep::SoloistKey);
-        m.apply_worker_event(
-            &WorkerEvent::Pasted {
-                step: SetupStep::ClientId,
-                text: "leak".into(),
-            },
-            now,
-        );
-        assert!(m.setup_soloist_key.is_empty());
-        for ch in "k3y-".chars() {
-            m.keyboard_char(ch);
-        }
-        m.keyboard_char('é');
-        assert_eq!(m.setup_soloist_key, "k3y-");
+        assert_eq!(m.setup_soloist_key, "  k3y-abc ");
+        m.keyboard_char('!');
+        assert_eq!(m.setup_soloist_key, "  k3y-abc ");
         assert_eq!(
             m.keyboard_submit(),
-            Some(UiCommand::SaveSoloistKey { key: "k3y-".into() })
+            Some(UiCommand::SaveSoloistKey {
+                key: "k3y-abc".into()
+            })
         );
-    }
-
-    #[test]
-    fn setup_screens_walk_back_and_skip_the_way_the_glossary_says() {
-        let mut m = setup_model(Screen::SignIn);
-        m.sign_in_pending = true;
-        let now = m.last_activity;
-        assert_eq!(m.press_screen(Hit::SignIn, now), Vec::<UiCommand>::new());
-        assert_eq!(
-            m.press_screen(Hit::Back, now),
-            vec![UiCommand::CancelSignIn]
-        );
-        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
-        assert!(!m.sign_in_pending);
-        m.sign_in_pending = false;
-        assert_eq!(m.press_screen(Hit::SignIn, now), Vec::<UiCommand>::new());
-        m.screen = Screen::SignIn;
-        assert_eq!(m.press_screen(Hit::SignIn, now), vec![UiCommand::SignIn]);
-        assert!(m.sign_in_pending);
-        m.sign_in_pending = false;
-        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
-        assert_eq!(m.screen, Screen::Setup(SetupStep::ClientId));
-        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
-        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
-        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
-        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
-        // A Client ID pinned in config leaves the Sign In Screen no step to
-        // go back to.
-        m.screen = Screen::SignIn;
-        m.client_id_editable = false;
-        assert_eq!(m.press_screen(Hit::Back, now), Vec::<UiCommand>::new());
-        assert_eq!(m.screen, Screen::SignIn);
-        // SKIP leaves the Soloist API Key step for the Idle Screen, key forgotten.
-        m.account_signed_in = true;
-        m.playback_enabled = true;
-        m.screen = Screen::Setup(SetupStep::SoloistKey);
-        m.setup_soloist_key = "half-entered".into();
         assert_eq!(
             m.press_screen(Hit::Skip, now),
             vec![UiCommand::SkipSoloistKey]
         );
         assert_eq!(m.screen, Screen::Idle);
         assert!(m.setup_soloist_key.is_empty());
-        // The Idle Screen's SOLOIST KEY returns to that step, and DOWNLOADS
-        // replaces it for an expired build.
         m.pair_allowed = true;
         assert_eq!(
             m.press_screen(Hit::SoloistKey, now),
             Vec::<UiCommand>::new()
         );
-        assert_eq!(m.screen, Screen::Setup(SetupStep::SoloistKey));
+        assert_eq!(m.screen, Screen::Setup);
         m.screen = Screen::Idle;
         m.expired_build = true;
         assert_eq!(
@@ -2788,49 +1114,22 @@ mod tests {
                 crate::spotify::soloist::DOWNLOADS_URL.into()
             )]
         );
-    }
-
-    #[test]
-    fn account_events_pick_the_setup_screen_the_account_state_calls_for() {
-        let mut m = setup_model(Screen::Playback);
-        let now = m.last_activity;
-        let id = "0123456789abcdef0123456789abcdef";
+        m.screen = Screen::Setup;
+        m.setup_soloist_key = "kept-key".into();
         m.apply_worker_event(
-            &WorkerEvent::Account(AccountUi::Setup {
-                step: SetupStep::SpotifyApp,
-                notice: None,
-            }),
+            &WorkerEvent::Setup {
+                notice: Some("rejected".into()),
+                clear_field: false,
+            },
             now,
         );
-        assert!(!m.account_signed_in);
-        assert_eq!(m.screen, Screen::Setup(SetupStep::SpotifyApp));
-        m.apply_worker_event(
-            &WorkerEvent::Account(AccountUi::SignIn {
-                notice: None,
-                client_id: id.into(),
-                client_id_editable: true,
-            }),
-            now,
-        );
-        assert_eq!(m.screen, Screen::SignIn);
-        assert_eq!(m.setup_client_id, id);
-        m.apply_worker_event(
-            &WorkerEvent::Account(AccountUi::SignedIn {
-                playback_enabled: true,
-            }),
-            now,
-        );
-        m.setup_soloist_key = "typed before the step was announced".into();
-        m.apply_worker_event(
-            &WorkerEvent::Account(AccountUi::Setup {
-                step: SetupStep::SoloistKey,
-                notice: None,
-            }),
-            now,
-        );
-        assert!(m.account_signed_in);
-        assert_eq!(m.screen, Screen::Setup(SetupStep::SoloistKey));
-        assert!(m.setup_soloist_key.is_empty());
+        assert_eq!(m.setup_soloist_key, "kept-key");
+        m.screen = Screen::Idle;
+        assert_eq!(m.press_screen(Hit::Reset, now), vec![UiCommand::Reset]);
+        m.screen = Screen::Playback;
+        assert_eq!(m.press_screen(Hit::Reset, now), vec![UiCommand::Reset]);
+        m.playback_enabled = false;
+        assert_eq!(m.press_screen(Hit::Reset, now), Vec::<UiCommand>::new());
     }
 
     #[test]

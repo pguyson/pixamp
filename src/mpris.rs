@@ -1,10 +1,9 @@
 //! Pixamp's own MPRIS service and the controller-facing snapshot types.
 //!
 //! Pixamp publishes `org.mpris.MediaPlayer2.pixamp` on the session bus whenever
-//! an Account is signed in and Spotify Soloist has a paired session. The
-//! transport controls and touch UI share the same controller channel; remote
-//! Spotify apps update the Canvas through Soloist events. The service is not
-//! served while unpaired or signed out.
+//! Spotify Soloist has a paired session. The transport controls and touch UI
+//! share the same controller channel; remote Spotify apps update the Canvas
+//! through Soloist events. The service is not served while unpaired or reset.
 
 use std::{
     collections::HashMap,
@@ -98,7 +97,6 @@ pub struct Caps {
     pub can_play: bool,
     pub can_pause: bool,
     pub can_seek: bool,
-    pub can_add_to_queue: bool,
     pub can_shuffle: bool,
     pub can_repeat: bool,
 }
@@ -226,7 +224,7 @@ impl MprisHandle {
         self.update(Some(snapshot));
     }
 
-    /// Convenience for withdrawing MPRIS (unpaired/logout/Sign In).
+    /// Convenience for withdrawing MPRIS (unpaired or reset).
     pub fn withdraw(&self) {
         self.update(None);
     }
@@ -515,15 +513,6 @@ impl PixampPlayer {
     }
 
     #[zbus(property)]
-    fn can_add_to_queue(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.caps.can_add_to_queue)
-    }
-
-    #[zbus(property)]
     fn can_shuffle(&self) -> bool {
         self.state
             .lock()
@@ -670,13 +659,6 @@ async fn emit_changes(
             .can_seek_changed(player.signal_emitter())
             .await?;
     }
-    if old.caps.can_add_to_queue != new.caps.can_add_to_queue {
-        player
-            .get()
-            .await
-            .can_add_to_queue_changed(player.signal_emitter())
-            .await?;
-    }
     if old.caps.can_shuffle != new.caps.can_shuffle {
         player
             .get()
@@ -731,7 +713,6 @@ mod tests {
                 can_play: true,
                 can_pause: true,
                 can_seek: true,
-                can_add_to_queue: true,
                 can_shuffle: true,
                 can_repeat: true,
             },
@@ -894,7 +875,6 @@ mod tests {
             );
             assert!(proxy.get_property::<bool>("CanGoNext").await.unwrap());
             assert!(proxy.get_property::<bool>("CanSeek").await.unwrap());
-            assert!(proxy.get_property::<bool>("CanAddToQueue").await.unwrap());
             assert!(proxy.get_property::<bool>("CanShuffle").await.unwrap());
             assert!(proxy.get_property::<bool>("CanRepeat").await.unwrap());
             assert!(proxy.get_property::<bool>("CanControl").await.unwrap());
