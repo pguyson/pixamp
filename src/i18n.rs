@@ -61,10 +61,10 @@ pub fn tr(lang: &str, key: Key) -> String {
         (Key::SignInWaiting, false) => "Waiting for Spotify in your browser".to_string(),
         (Key::SignInWaiting, true) => "กำลังรอ Spotify ในเบราว์เซอร์".to_string(),
         (Key::Pairing, false) => {
-            "On Spotify on your LAN, select Pixamp Spotify app and pair Pixamp".to_string()
+            "In Spotify on the same LAN, open Devices and select Pixamp (allow inbound LAN TCP if it never appears)".to_string()
         }
         (Key::Pairing, true) => {
-            "เปิด Spotify ในเครือข่ายเดียวกัน เลือกแอป Spotify ของ Pixamp แล้วจับคู่ Pixamp".to_string()
+            "เปิด Spotify บนเครือข่ายเดียวกัน เลือกอุปกรณ์ Pixamp ใน Connect (อนุญาต TCP ขาเข้าจาก LAN หากไม่ขึ้น)".to_string()
         }
     }
 }
