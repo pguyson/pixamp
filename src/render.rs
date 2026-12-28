@@ -8,8 +8,7 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var canvas: texture_2d<f32>;
-@group(0) @binding(1) var nearest: sampler;
-@group(0) @binding(2) var<uniform> size: vec2<f32>;
+@group(0) @binding(1) var<uniform> scale: vec4<u32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -19,8 +18,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 
 @fragment
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let uv = pos.xy / size;
-    return textureSampleLevel(canvas, nearest, uv, 0.0);
+    let dims = vec2<i32>(textureDimensions(canvas));
+    let s = max(i32(scale.x), 1);
+    let p = clamp(vec2<i32>(pos.xy) / s, vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(canvas, p, 0);
 }
 "#;
 
@@ -38,15 +39,14 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    size_buffer: wgpu::Buffer,
+    scale_buffer: wgpu::Buffer,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     texture_format: wgpu::TextureFormat,
     /// The Canvas size the texture was created for.
     canvas_size: (u32, u32),
-    /// Output pixels per Fat Pixel on each axis.
-    scale: [f32; 2],
+    /// Output pixels per Fat Pixel.
+    scale: u32,
 }
 
 impl Renderer {
@@ -121,7 +121,7 @@ impl Renderer {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -129,12 +129,6 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -178,21 +172,14 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pixamp nearest"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let size_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pixamp size"),
-            size: 8,
+        let scale_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pixamp scale"),
+            size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let texture = blank_texture(&device, texture_format);
-        let bind_group = new_bind_group(&device, &layout, &texture, &sampler, &size_buffer);
+        let bind_group = new_bind_group(&device, &layout, &texture, &scale_buffer);
         Ok(Renderer {
             surface,
             device,
@@ -200,13 +187,12 @@ impl Renderer {
             config,
             pipeline,
             layout,
-            sampler,
-            size_buffer,
+            scale_buffer,
             texture,
             bind_group,
             texture_format,
             canvas_size: (0, 0),
-            scale: [0.0, 0.0],
+            scale: 0,
         })
     }
 
@@ -229,6 +215,7 @@ impl Renderer {
     pub fn present(
         &mut self,
         canvas: &crate::canvas::Canvas,
+        fat_scale: u32,
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<bool> {
         let (cw, ch) = (canvas.w.max(1) as u32, canvas.h.max(1) as u32);
@@ -252,8 +239,7 @@ impl Renderer {
                 &self.device,
                 &self.layout,
                 &self.texture,
-                &self.sampler,
-                &self.size_buffer,
+                &self.scale_buffer,
             );
             self.canvas_size = (cw, ch);
         }
@@ -276,14 +262,18 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        // The shader divides fragment positions (in output pixels) by the
-        // output size to get 0..1 texture coordinates; nearest sampling then
-        // lands each Fat Pixel on a whole number of output pixels.
-        let size = [self.config.width as f32, self.config.height as f32];
-        if size != self.scale {
-            self.scale = size;
-            let bytes: Vec<u8> = size.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            self.queue.write_buffer(&self.size_buffer, 0, &bytes);
+        // Exact integer texel fetch keeps every Fat Pixel on an exact s×s block
+        // of panel pixels with zero sub-texel wobble.
+        let s = fat_scale.max(1);
+        if s != self.scale {
+            self.scale = s;
+            let bytes: [u8; 16] = [s, 0, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("16 bytes");
+            self.queue.write_buffer(&self.scale_buffer, 0, &bytes);
         }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -362,8 +352,7 @@ fn new_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     texture: &wgpu::Texture,
-    sampler: &wgpu::Sampler,
-    size_buffer: &wgpu::Buffer,
+    scale_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -376,11 +365,7 @@ fn new_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: size_buffer.as_entire_binding(),
+                resource: scale_buffer.as_entire_binding(),
             },
         ],
     })

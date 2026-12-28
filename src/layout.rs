@@ -22,6 +22,21 @@ pub fn choose_scale(phys_w: u32, mm_w: u32) -> i32 {
     (FAT_PIXEL_MM / pitch).round().clamp(1.0, 16.0) as i32
 }
 
+/// Fat Pixel size for a surface on an output of `output_w` × `mm_w`.
+/// Ensures at least `320` Fat Pixels vertically when the surface allows it,
+/// keeping wide displays like the Xeneon Edge (`2560×720`, EDID `360 mm`) at
+/// `fat = 2` (`1280×360`) instead of `fat = 3` (`854×240`).
+pub fn choose_scale_for_surface(output_w: u32, mm_w: u32, phys_h: u32) -> i32 {
+    let mut scale = choose_scale(output_w, mm_w);
+    const MIN_GRID_H: u32 = 320;
+    if phys_h >= MIN_GRID_H {
+        while scale > 1 && phys_h / (scale as u32) < MIN_GRID_H {
+            scale -= 1;
+        }
+    }
+    scale
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Circle {
     pub cx: i32,
@@ -472,7 +487,8 @@ impl Layout {
         // Right Hero: Full-height Visualizer + Dedicated Attribution Tray
         let attr_h = s(46).max(42);
         let attr_card = Rect::new(right_x, gh - pad - attr_h, right_w, attr_h);
-        let (logo, reset, link_back) = attribution_tray_rects(attr_card, s(152), s(82));
+        let (logo, reset, link_back) =
+            attribution_tray_rects(attr_card, s(152).max(136), s(82).max(62));
         let logo_zone = if logo.w >= 70 {
             exclusion_zone(19) as i32
         } else {
@@ -1023,6 +1039,16 @@ mod tests {
         assert_eq!(choose_scale(3840, 598), 3);
         assert_eq!(choose_scale(5120, 1193), 2);
         assert_eq!(choose_scale(1920, 0), 2);
+    }
+
+    #[test]
+    fn surface_scale_keeps_xeneon_edge_at_two_and_4k_at_three() {
+        // Real Xeneon Edge EDID reports 360 mm width for 2560x720.
+        assert_eq!(choose_scale(2560, 360), 3);
+        assert_eq!(choose_scale_for_surface(2560, 360, 720), 2);
+        assert_eq!(choose_scale_for_surface(2560, 360, 646), 2);
+        // 4K 27" keeps fat = 3 (1280x720).
+        assert_eq!(choose_scale_for_surface(3840, 600, 2160), 3);
     }
 
     #[test]

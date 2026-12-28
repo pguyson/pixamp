@@ -98,6 +98,8 @@ struct OutputInfo {
     name: String,
     /// Physical size in millimetres, from `wl_output`.
     mm: (i32, i32),
+    /// Native output width in physical pixels, from the current `wl_output` mode.
+    px_w: i32,
     transform: wl_output::Transform,
 }
 
@@ -321,7 +323,13 @@ impl Ui {
             return;
         }
         let mm = self.output_info.as_ref().map_or(0, |i| i.mm.0.max(0)) as u32;
-        let fat = layout::choose_scale(bw as u32, mm);
+        let output_w = self
+            .output_info
+            .as_ref()
+            .map(|i| i.px_w.max(0) as u32)
+            .filter(|w| *w > 0)
+            .unwrap_or(bw as u32);
+        let fat = layout::choose_scale_for_surface(output_w, mm, bh as u32);
         let layout = Layout::build(bw as u32, bh as u32, fat);
         if self.buffer == (bw, bh)
             && self.layout.as_ref().is_some_and(|l| *l == layout)
@@ -663,7 +671,7 @@ impl Ui {
             return;
         };
         let mut requested = false;
-        match renderer.present(&self.canvas, || {
+        match renderer.present(&self.canvas, layout.scale as u32, || {
             if request_callback && let Some(surface) = surface {
                 surface.frame(&qh, FrameCallbackData(surface.clone()));
                 requested = true;
@@ -785,9 +793,15 @@ impl CompositorHandler for Ui {
         }
         self.output = Some(output.clone());
         if let Some(info) = self.outputs.info(output) {
+            let px_w = info
+                .modes
+                .iter()
+                .find(|m| m.current)
+                .map_or(0, |m| m.dimensions.0);
             self.output_info = Some(OutputInfo {
                 name: info.name.clone().unwrap_or_default(),
                 mm: info.physical_size,
+                px_w,
                 transform: info.transform,
             });
             if info.transform != wl_output::Transform::Normal {
@@ -834,9 +848,15 @@ impl OutputHandler for Ui {
         if self.output.as_ref() == Some(&output)
             && let Some(info) = self.outputs.info(&output)
         {
+            let px_w = info
+                .modes
+                .iter()
+                .find(|m| m.current)
+                .map_or(0, |m| m.dimensions.0);
             self.output_info = Some(OutputInfo {
                 name: info.name.clone().unwrap_or_default(),
                 mm: info.physical_size,
+                px_w,
                 transform: info.transform,
             });
             self.recompute_buffer();

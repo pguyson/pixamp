@@ -134,7 +134,7 @@ pub fn draw(m: &Model, l: &Layout, text: &mut Text, canvas: &mut Canvas, now: In
             text,
             canvas,
             &album,
-            st(l.album_px, Weight::Regular, ink(1), align),
+            st(l.album_px, Weight::Regular, ink(2), align),
             l.album.translate(slide_x, 0),
             now,
         );
@@ -300,7 +300,7 @@ fn draw_hud_banner(
 ) {
     let bg = |i: usize| opaque(palette.bg[i]);
     let ink = |i: usize| opaque(palette.ink[i]);
-    canvas.dither(l.hud, bg(1), bg(2));
+    canvas.rect(l.hud, bg(1));
     canvas.thick_frame(l.hud, 2, ink(2));
 
     // Star sprite + LV badge.
@@ -1304,17 +1304,33 @@ fn arcade_text_button(
             opaque(shine),
         );
     }
-    let px = if body.h >= 16 {
+    let mut px = if body.h >= 16 {
         (body.h * 52 / 100).clamp(9, 13) as u32
     } else {
         (body.h * 48 / 100).clamp(8, 13) as u32
     };
-    let weight = if px <= 10 {
-        Weight::Regular
-    } else {
-        Weight::SemiBold
-    };
-    let shaped = text.line(label, px, weight);
+    let max_text_w = (body.w - 2 * bw - 4).max(1);
+    let mut shaped = text.line(
+        label,
+        px,
+        if px <= 10 {
+            Weight::Regular
+        } else {
+            Weight::SemiBold
+        },
+    );
+    while shaped.width > max_text_w && px > 8 {
+        px -= 1;
+        shaped = text.line(
+            label,
+            px,
+            if px <= 10 {
+                Weight::Regular
+            } else {
+                Weight::SemiBold
+            },
+        );
+    }
     let x = body.x + (body.w - shaped.width) / 2;
     let baseline = body.y + (body.h + (px as i32 * 3 / 4)) / 2;
     text.draw(canvas, &shaped, x, baseline, opaque(fg), Some(body));
@@ -1536,13 +1552,18 @@ fn line(text: &mut Text, canvas: &mut Canvas, s: &str, style: Style, box_: Rect,
         let step = (ms / 16) % (w + 64);
         box_.x - step.saturating_sub(32)
     };
+    // Give Thai stacked vowels/tone marks vertical headroom while keeping
+    // horizontal clipping exact for marquee scrolling.
+    let top_pad = (px / 2) as i32;
+    let bot_pad = (px / 3) as i32;
+    let clip = Rect::new(box_.x, box_.y - top_pad, box_.w, box_.h + top_pad + bot_pad);
     text.draw(
         canvas,
         &shaped,
         x,
         Layout::baseline(box_, px),
         color,
-        Some(box_),
+        Some(clip),
     );
 }
 
@@ -1664,7 +1685,7 @@ fn visualizer(
     };
     if show_hdr {
         let hdr = Rect::new(v.x + 6, v.y + 6, (v.w - 12).max(1), hdr_h);
-        canvas.dither(hdr, opaque(palette.bg[1]), opaque(palette.bg[2]));
+        canvas.rect(hdr, opaque(palette.bg[1]));
         let hdr_px = (hdr_h - 4).clamp(8, 12) as u32;
         line(
             text,
