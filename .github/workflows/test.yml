@@ -35,8 +35,8 @@ jobs:
           else
             deps=(
               fontconfig freetype2 hicolor-icon-theme libglvnd libpipewire
-              vulkan-icd-loader wl-clipboard xdg-utils
-              cargo clang pkgconf
+              vulkan-icd-loader wayland wl-clipboard xdg-utils
+              cargo clang libxkbcommon pkgconf
               dbus noto-fonts noto-fonts-cjk
             )
           fi
