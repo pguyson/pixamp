@@ -70,11 +70,48 @@ impl Face {
     fn covers(&self, s: &str) -> bool {
         s.chars()
             .filter(|c| !c.is_whitespace() && !c.is_control())
-            .all(|c| self.index(c) != Some(0))
+            .all(|c| self.index(c).is_some())
     }
 
     fn index(&self, c: char) -> Option<u32> {
         self.ft.get_char_index(c as usize)
+    }
+
+    /// Set the `wght` variation axis to Regular (400) for variable fallback
+    /// fonts whose default axis is Thin (like `NotoSansCJK-VF.otf.ttc`), so
+    /// monochrome 1-bit glyphs stay legible instead of vanishing.
+    fn set_default_weight(&mut self, lib: &Library) {
+        use freetype::ffi;
+        unsafe {
+            let raw_face = self.ft.raw_mut();
+            let mut mm_var: *mut ffi::FT_MM_Var = std::ptr::null_mut();
+            if ffi::FT_Get_MM_Var(raw_face, &mut mm_var) != 0 || mm_var.is_null() {
+                return;
+            }
+            let num_axis = (*mm_var).num_axis as usize;
+            let mut coords = vec![0 as ffi::FT_Fixed; num_axis];
+            let mut has_wght = false;
+            let wght_tag = u32::from_be_bytes(*b"wght") as ffi::FT_ULong;
+            for (i, coord) in coords.iter_mut().enumerate().take(num_axis) {
+                let axis = &*(*mm_var).axis.add(i);
+                *coord = axis.def;
+                if axis.tag == wght_tag {
+                    let target = (400i64 << 16) as ffi::FT_Fixed;
+                    if axis.def < target {
+                        *coord = target.clamp(axis.minimum, axis.maximum);
+                        has_wght = true;
+                    }
+                }
+            }
+            if has_wght {
+                let _ = ffi::FT_Set_Var_Design_Coordinates(
+                    raw_face,
+                    num_axis as ffi::FT_UInt,
+                    coords.as_ptr(),
+                );
+            }
+            let _ = ffi::FT_Done_MM_Var(lib.raw() as *mut _, mm_var);
+        }
     }
 }
 
@@ -255,8 +292,12 @@ impl Text {
         if self.faces[primary].covers(text) {
             return primary;
         }
-        if let Some(found) = self.fallback.get(&script) {
-            return found.unwrap_or(primary);
+        if let Some(found) = self.fallback.get(&script).copied() {
+            match found {
+                Some(idx) if self.faces[idx].covers(text) => return idx,
+                None => return primary,
+                Some(_) => {}
+            }
         }
         let found = {
             let system = Arc::clone(&self.system);
@@ -267,38 +308,70 @@ impl Text {
                     self.pending_fallback = true;
                     return primary;
                 }
-                Some(db) => self.find_fallback(db, text),
+                Some(db) => self.find_fallback(db, script, text),
             }
         };
-        self.fallback.insert(script, found);
+        if found.is_some() || !self.fallback.contains_key(&script) {
+            self.fallback.insert(script, found);
+        }
         found.unwrap_or(primary)
     }
 
     /// Load the first desktop font, in a stable preference order, that covers
-    /// `text`. Noto faces come first because Omarchy ships them for every script.
-    fn find_fallback(&mut self, db: &fontdb::Database, text: &str) -> Option<usize> {
+    /// `text`. Noto faces come first because Omarchy ships them for every script,
+    /// with script-appropriate CJK variants ranked ahead of others.
+    fn find_fallback(
+        &mut self,
+        db: &fontdb::Database,
+        script: Script,
+        text: &str,
+    ) -> Option<usize> {
+        let preferred_tags: &[&str] = match script {
+            Script::Hangul => &["kr", "KR", "Korean"],
+            Script::Hiragana | Script::Katakana | Script::Han => {
+                &["jp", "JP", "Japanese", "sc", "SC"]
+            }
+            _ => &[],
+        };
         let mut candidates: Vec<&fontdb::FaceInfo> = db
             .faces()
             .filter(|info| {
                 let name = &info.post_script_name;
                 let skip = ["Emoji", "Color", "Mono", "Music", "Math", "Symbols"];
-                name.starts_with("Noto")
-                    && !skip.iter().any(|s| name.contains(s))
-                    && !info.monospaced
+                !skip.iter().any(|s| name.contains(s)) && !info.monospaced
             })
             .collect();
         candidates.sort_by(|a, b| {
             let rank = |info: &fontdb::FaceInfo| {
                 let name = &info.post_script_name;
-                let plain = name.contains("Regular") || name.ends_with("-Regular");
-                (u8::from(!plain), name.clone())
+                let family = info.families.first().map(|(f, _)| f.as_str()).unwrap_or("");
+                let is_noto = name.starts_with("Noto") || family.starts_with("Noto");
+                let is_sans = name.contains("Sans") || family.contains("Sans");
+                let script_match = preferred_tags
+                    .iter()
+                    .position(|tag| name.contains(tag) || family.contains(tag))
+                    .unwrap_or(preferred_tags.len());
+                let regular = name.contains("Regular")
+                    || name.ends_with("-Regular")
+                    || info.weight == fontdb::Weight::NORMAL;
+                (
+                    u8::from(!is_noto),
+                    u8::from(!is_sans),
+                    script_match,
+                    u8::from(!regular),
+                    name.clone(),
+                )
             };
             rank(a).cmp(&rank(b))
         });
         for info in candidates {
             let found = db.with_face_data(info.id, |data, index| {
-                let face = Face::load(&self.lib, data, index).ok()?;
-                (face.ft.num_glyphs() > 0 && face.covers(text)).then_some(face)
+                let mut face = Face::load(&self.lib, data, index).ok()?;
+                if face.ft.num_glyphs() == 0 || !face.covers(text) {
+                    return None;
+                }
+                face.set_default_weight(&self.lib);
+                Some(face)
             });
             if let Some(face) = found.flatten() {
                 self.faces.push(face);
@@ -439,6 +512,40 @@ mod tests {
     fn empty_text_is_an_empty_line() {
         let mut text = Text::new().unwrap();
         assert_eq!(text.line("", 24, Weight::Regular).width, 0);
+    }
+
+    #[test]
+    fn mali_reports_missing_cjk_glyphs() {
+        let text = Text::new().unwrap();
+        assert!(text.faces[0].covers("Hello สวัสดี"));
+        assert!(!text.faces[0].covers("안녕하세요"));
+        assert!(!text.faces[0].covers("ベテルギウス"));
+        assert!(!text.faces[0].covers("你好世界"));
+    }
+
+    #[test]
+    fn cjk_fallback_renders_korean_and_japanese_without_tofu() {
+        let mut text = Text::new().unwrap();
+        assert!(text.wait_for_fonts(std::time::Duration::from_secs(20)));
+        for sample in ["안녕하세요 · BTS", "ベテルギウス · Yuuri", "晴天 · 周杰倫"]
+        {
+            let line = text.line(sample, 16, Weight::Regular);
+            assert!(line.width > 40, "{sample}: width {}", line.width);
+            assert!(
+                line.placed.iter().all(|p| !p.glyph.mask.bits.is_empty()),
+                "{sample}: a glyph rasterised to nothing"
+            );
+            // Primary Mali must not have been chosen for the CJK prefix.
+            let first_ch = sample.chars().next().unwrap();
+            assert!(
+                text.faces[0].index(first_ch).is_none(),
+                "{sample}: expected fallback for {first_ch}"
+            );
+        }
+        assert!(
+            text.faces.len() > 2,
+            "expected at least one fallback face loaded"
+        );
     }
 
     #[test]
