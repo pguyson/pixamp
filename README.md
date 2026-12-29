@@ -1,5 +1,7 @@
 # Pixamp
 
+[![Test](https://github.com/pguyson/pixamp/actions/workflows/test.yml/badge.svg)](https://github.com/pguyson/pixamp/actions/workflows/test.yml)
+
 A retro pixel-style Spotify controller and visualizer. Pixamp is an ordinary
 Wayland window: move it, resize it, fullscreen it on the monitor you want.
 It receives Spotify Connect playback through its own Spotify Connect device
@@ -55,6 +57,14 @@ sudo pacman -S --needed clang pkgconf libpipewire freetype2 wl-clipboard xdg-uti
 
 ### Install and launch
 
+> On Omarchy, install the package from the Omarchy package repository instead:
+>
+> ```sh
+> omarchy-pkg-add pixamp
+> ```
+>
+> It installs the binary, launcher entry, icon and the `pixamp.service` systemd user unit. To build from source:
+
 ```sh
 git clone https://github.com/pguyson/pixamp.git
 cd pixamp
@@ -72,6 +82,14 @@ pixamp
 ```
 
 ### Start automatically with your session (optional)
+
+A package install already ships the unit, so enabling it is enough:
+
+```sh
+systemctl --user enable --now pixamp.service
+```
+
+A source install copies the unit first:
 
 ```sh
 install -Dm644 packaging/pixamp.service ~/.config/systemd/user/pixamp.service
@@ -231,6 +249,9 @@ and cache live under `~/.local/state/pixamp/soloist/` and
 
 ## Update and uninstall
 
+The Omarchy package updates with the system (`pacman -Syu`) and is removed
+with `omarchy-pkg-remove pixamp`.
+
 To update from a checkout:
 
 ```sh
@@ -292,6 +313,12 @@ The look harness renders the Canvas offscreen to a PNG (fixtures, no
 compositor, no audio); `tests/golden/` holds the reference images.
 
 Design decisions live in `docs/adr/`, terms in `GLOSSARY.md`.
+
+CI runs `bin/test` in an Arch container on every push to `main` and every
+pull request (`.github/workflows/test.yml`); pushing a `v<version>` tag matching
+`Cargo.toml` tests again and publishes a GitHub release
+(`.github/workflows/release.yml`); the `pixamp` recipe in `omacom/omarchy-pkgs`
+watches those releases and updates the Omarchy package automatically.
 
 ## License
 
