@@ -85,15 +85,7 @@ pub fn parse_entity(value: &Value) -> Entity {
 
     let album = decorations
         .and_then(|d| d.get("parent"))
-        .and_then(|v| v.get("entity"))
-        .and_then(|v| {
-            v.get("decorations")
-                .and_then(|d| d.get("identity"))
-                .and_then(|i| i.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| v.get("name").and_then(Value::as_str))
-        })
-        .map(str::to_owned);
+        .and_then(entity_display_name);
 
     let creators = decorations
         .and_then(|d| d.get("creators"))
@@ -150,12 +142,15 @@ pub fn parse_entity(value: &Value) -> Entity {
 }
 
 fn entity_display_name(value: &Value) -> Option<String> {
-    value
+    let entity = value.get("entity").unwrap_or(value);
+    entity
         .get("decorations")
         .and_then(|d| d.get("identity"))
         .and_then(|i| i.get("name"))
         .and_then(Value::as_str)
+        .or_else(|| entity.get("name").and_then(Value::as_str))
         .or_else(|| value.get("name").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
@@ -657,6 +652,36 @@ mod tests {
         assert_eq!(entity.duration_ms, Some(245_000));
         assert_eq!(entity.ratings, vec!["explicit", "south_korea_19"]);
         assert!(entity.explicit());
+    }
+
+    #[test]
+    fn entity_reads_wrapped_soloist_creators_into_snapshot_artists() {
+        let value: Value = serde_json::from_str(
+            r#"{
+              "type":"playback_state","status":"playing",
+              "item":{
+                "uri":"spotify:track:6472TSRvXlqcmg3iSh4GEi",
+                "entity_type":"track",
+                "decorations":{
+                  "identity":{"name":"nostalgia"},
+                  "parent":{"entity":{"uri":"spotify:album:7posuhCeCtSWbHS2BJTuIG","entity_type":"album","decorations":{"identity":{"name":"nostalgia"}}}},
+                  "creators":[
+                    {"entity":{"uri":"spotify:artist:0lgENJQUkqkDbpsTYEayOr","entity_type":"artist","decorations":{"identity":{"name":"JUNNY"}}}},
+                    {"entity":{"uri":"spotify:artist:3IjHX8KZKoeq3X4QgXxqbT","entity_type":"artist","decorations":{"identity":{"name":"JAY B"}}}}
+                  ],
+                  "playback":{"duration_ms":196867,"content_ratings":[]}
+                }
+              },
+              "position":{"position_ms":45842,"timestamp_ms":1798512369273,"speed":1.0}
+            }"#,
+        )
+        .unwrap();
+        let state = PlaybackState::parse(&value).unwrap();
+        assert_eq!(state.item.name.as_deref(), Some("nostalgia"));
+        assert_eq!(state.item.album.as_deref(), Some("nostalgia"));
+        assert_eq!(state.item.creators, vec!["JUNNY", "JAY B"]);
+        let snapshot = state.snapshot(Instant::now());
+        assert_eq!(snapshot.track.artists, vec!["JUNNY", "JAY B"]);
     }
 
     #[test]
